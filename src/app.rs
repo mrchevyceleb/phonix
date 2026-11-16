@@ -5,7 +5,7 @@ use std::time::Instant;
 use crossbeam_channel::Sender;
 use egui::{Align, Color32, Layout, RichText, ScrollArea, TextEdit, Vec2};
 
-use crate::store::{Entry, Store};
+use crate::store::Store;
 use crate::config::Config;
 use crate::config::{SoundPreset, LocalModelSize};
 use crate::hotkey;
@@ -36,7 +36,7 @@ impl Theme {
 pub enum AppEvent {
     RecordingStarted,
     RecordingStopped,
-    Transcribed { text: String, raw: String, for_long_dictate: bool },
+    Transcribed { text: String, for_long_dictate: bool },
     StatusUpdate(String),
     Error(String),
     UpdateAvailable { version: String, url: String, download_url: String },
@@ -143,6 +143,25 @@ impl PhonixApp {
     ) -> Self {
         Self::setup_theme(&cc.egui_ctx);
 
+        // Wake the UI only when the pipeline actually sends something, so an
+        // idle app draws zero frames (it used to force 20 redraws/sec forever).
+        let event_rx = {
+            let (ui_tx, ui_rx) = crossbeam_channel::unbounded();
+            let ctx = cc.egui_ctx.clone();
+            std::thread::Builder::new()
+                .name("phonix-ui-waker".into())
+                .spawn(move || {
+                    for ev in event_rx {
+                        if ui_tx.send(ev).is_err() {
+                            break;
+                        }
+                        ctx.request_repaint();
+                    }
+                })
+                .expect("failed to spawn ui waker thread");
+            ui_rx
+        };
+
         // Shared flag: tray event thread sets this when "Open" is clicked.
         let tray_open_requested = Arc::new(AtomicBool::new(false));
 
@@ -153,6 +172,14 @@ impl PhonixApp {
             let open_flag = Arc::clone(&tray_open_requested);
             let quit_id = tray_menu_ids.as_ref().map(|ids| ids.quit.clone());
             let open_id = tray_menu_ids.as_ref().map(|ids| ids.open.clone());
+            let native = native_window_handle(cc);
+            // The tray window is minimized+hidden, and eframe ignores repaint
+            // requests for minimized windows, so restore it natively first.
+            let open_window = move || {
+                restore_native_window(native);
+                open_flag.store(true, Ordering::Relaxed);
+                ctx.request_repaint();
+            };
 
             std::thread::Builder::new()
                 .name("phonix-tray-events".into())
@@ -162,8 +189,7 @@ impl PhonixApp {
                     // Tray icon clicks (left-click to open)
                     while let Ok(event) = tray_icon::TrayIconEvent::receiver().try_recv() {
                         if matches!(event, tray_icon::TrayIconEvent::Click { .. }) {
-                            open_flag.store(true, Ordering::Relaxed);
-                            ctx.request_repaint();
+                            open_window();
                         }
                     }
 
@@ -177,14 +203,10 @@ impl PhonixApp {
                         }
                         if let Some(ref oid) = open_id {
                             if event.id == *oid {
-                                open_flag.store(true, Ordering::Relaxed);
-                                ctx.request_repaint();
+                                open_window();
                             }
                         }
                     }
-
-                    // Keep egui alive so pipeline events are processed while hidden
-                    ctx.request_repaint();
                 })
                 .expect("failed to spawn tray event thread");
         }
@@ -325,7 +347,8 @@ impl eframe::App for PhonixApp {
                     }
                     // Sound played in pipeline thread for lower latency
                 }
-                AppEvent::Transcribed { text, raw, for_long_dictate } => {
+                // History is saved by the pipeline, so it persists even while hidden.
+                AppEvent::Transcribed { text, for_long_dictate } => {
                     self.status = format!("Ready - hold {} to dictate", hotkey::format_hotkey_display(&self.config.record_key));
                     if let Some(ov) = self.overlay.get() {
                         ov.set_state(crate::overlay::STATE_HIDDEN);
@@ -337,7 +360,6 @@ impl eframe::App for PhonixApp {
                         self.long_dictate_text.push_str(&text);
                         self.active_tab = Tab::LongDictate;
                     }
-                    self.store.lock().unwrap().push(Entry::new(text, raw));
                 }
                 AppEvent::StatusUpdate(ref s) => {
                     if let Some(ov) = self.overlay.get() {
@@ -375,12 +397,17 @@ impl eframe::App for PhonixApp {
         // Quit is handled directly by the tray event thread via process::exit.
         if self.tray_open_requested.swap(false, Ordering::Relaxed) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
 
-        // Intercept window close → hide to tray instead (if enabled)
+        // Intercept window close → hide to tray instead (if enabled).
+        // Minimize before hiding: eframe 0.28 busy-loops at 100% CPU on a
+        // hidden-but-not-minimized window whenever a repaint is requested,
+        // and stops running update() entirely.
         if ctx.input(|i| i.viewport().close_requested()) && self.config.close_to_tray && !self.force_quit {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
 
@@ -1593,6 +1620,32 @@ impl PhonixApp {
         }
     }
 }
+
+/// Raw HWND of the main window (0 if unavailable / not Windows).
+fn native_window_handle(cc: &eframe::CreationContext) -> isize {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match cc.window_handle().map(|h| h.as_raw()) {
+        Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
+        _ => 0,
+    }
+}
+
+#[cfg(windows)]
+fn restore_native_window(hwnd: isize) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{SetForegroundWindow, ShowWindow, SW_RESTORE};
+    if hwnd == 0 {
+        return;
+    }
+    let h = HWND(hwnd as *mut std::ffi::c_void);
+    unsafe {
+        let _ = ShowWindow(h, SW_RESTORE);
+        let _ = SetForegroundWindow(h);
+    }
+}
+
+#[cfg(not(windows))]
+fn restore_native_window(_hwnd: isize) {}
 
 fn truncate(s: &str, max: usize) -> String {
     if s.len() <= max {

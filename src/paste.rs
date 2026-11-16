@@ -7,9 +7,8 @@ use anyhow::Result;
 ///   2. Flush all modifier keys (prevents ghost Ctrl/Alt state)
 ///   3. Copy text to clipboard, then simulate Ctrl+V
 pub fn paste(text: &str, target_hwnd: u64) -> Result<()> {
-    if target_hwnd != 0 {
-        focus_window(target_hwnd);
-        // Give the window time to process the focus event
+    // Only refocus (and wait for it) if the user switched windows meanwhile.
+    if target_hwnd != 0 && focus_window(target_hwnd) {
         std::thread::sleep(std::time::Duration::from_millis(150));
     }
 
@@ -19,15 +18,19 @@ pub fn paste(text: &str, target_hwnd: u64) -> Result<()> {
 
 // ── Windows implementation ────────────────────────────────────────────────────
 
+/// Bring `hwnd` to the foreground. Returns false if it already was.
 #[cfg(windows)]
-fn focus_window(hwnd: u64) {
+fn focus_window(hwnd: u64) -> bool {
     use windows::Win32::Foundation::HWND as WinHWND;
     use windows::Win32::UI::WindowsAndMessaging::{
-        IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE,
+        GetForegroundWindow, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE,
     };
 
     let hwnd = WinHWND(hwnd as *mut std::ffi::c_void);
     unsafe {
+        if GetForegroundWindow() == hwnd {
+            return false;
+        }
         // Only restore if the window is minimized. Calling SW_RESTORE on a
         // maximized window (e.g. VS Code) would un-maximize it.
         if IsIconic(hwnd).as_bool() {
@@ -35,6 +38,7 @@ fn focus_window(hwnd: u64) {
         }
         let _ = SetForegroundWindow(hwnd);
     }
+    true
 }
 
 #[cfg(windows)]
@@ -68,8 +72,8 @@ fn release_modifiers() {
         unsafe {
             let _ = SendInput(&key_ups, std::mem::size_of::<INPUT>() as i32);
         }
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    std::thread::sleep(std::time::Duration::from_millis(50));
 }
 
 #[cfg(windows)]
@@ -170,7 +174,7 @@ fn type_text(text: &str) {
 // ── macOS implementation ─────────────────────────────────────────────────────
 
 #[cfg(target_os = "macos")]
-fn focus_window(pid: u64) {
+fn focus_window(pid: u64) -> bool {
     use objc::{class, msg_send, sel, sel_impl};
     unsafe {
         let cls = class!(NSRunningApplication);
@@ -181,6 +185,7 @@ fn focus_window(pid: u64) {
             let _: bool = msg_send![app, activateWithOptions: 0x2u64];
         }
     }
+    true
 }
 
 #[cfg(target_os = "macos")]
@@ -232,7 +237,7 @@ fn type_text(text: &str) {
 // ── Fallback stubs (Linux, etc.) ─────────────────────────────────────────────
 
 #[cfg(not(any(windows, target_os = "macos")))]
-fn focus_window(_hwnd: u64) {}
+fn focus_window(_hwnd: u64) -> bool { false }
 
 #[cfg(not(any(windows, target_os = "macos")))]
 fn type_text(_text: &str) {}

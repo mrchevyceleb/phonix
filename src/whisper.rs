@@ -12,7 +12,9 @@ pub async fn transcribe(samples: Vec<f32>, sample_rate: u32, config: &Config, cl
         return Ok(String::new());
     }
 
-    let wav = encode_wav(samples, sample_rate)?;
+    // Whisper works at 16kHz internally. Mics usually run at 44.1/48kHz, so
+    // downsampling here cuts the upload ~3x, which is most of the latency.
+    let wav = encode_wav(&downsample(&samples, sample_rate, WHISPER_RATE), sample_rate.min(WHISPER_RATE))?;
     let url = format!("{}/audio/transcriptions", config.whisper_url().trim_end_matches('/'));
 
     let file_part = multipart::Part::bytes(wav)
@@ -46,8 +48,27 @@ pub async fn transcribe(samples: Vec<f32>, sample_rate: u32, config: &Config, cl
     Ok(resp.text().await?.trim().to_string())
 }
 
+const WHISPER_RATE: u32 = 16_000;
+
+/// Downsample by averaging each output sample's input window (box filter,
+/// doubles as the anti-alias low-pass). No-op if already at or below `to`.
+fn downsample(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
+    if from <= to {
+        return samples.to_vec();
+    }
+    let ratio = from as f64 / to as f64;
+    let out_len = (samples.len() as f64 / ratio) as usize;
+    (0..out_len)
+        .map(|i| {
+            let start = (i as f64 * ratio) as usize;
+            let end = (((i + 1) as f64 * ratio) as usize).min(samples.len()).max(start + 1);
+            samples[start..end].iter().sum::<f32>() / (end - start) as f32
+        })
+        .collect()
+}
+
 /// Encode mono f32 samples as a WAV file in memory.
-fn encode_wav(samples: Vec<f32>, sample_rate: u32) -> Result<Vec<u8>> {
+fn encode_wav(samples: &[f32], sample_rate: u32) -> Result<Vec<u8>> {
     let spec = WavSpec {
         channels: 1,
         sample_rate,
@@ -59,7 +80,7 @@ fn encode_wav(samples: Vec<f32>, sample_rate: u32) -> Result<Vec<u8>> {
     {
         let cursor = Cursor::new(&mut buf);
         let mut writer = WavWriter::new(cursor, spec)?;
-        for s in samples {
+        for &s in samples {
             writer.write_sample((s.clamp(-1.0, 1.0) * 32767.0) as i16)?;
         }
         writer.finalize()?;

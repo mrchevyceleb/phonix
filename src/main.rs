@@ -21,7 +21,7 @@ use app::{AppEvent, PhonixApp, PipelineCmd, SharedFlags};
 use audio::AudioRecorder;
 use config::Config;
 use crossbeam_channel::bounded;
-use store::Store;
+use store::{Entry, Store};
 use tokio::runtime::Runtime;
 
 /// Debug logger that writes to %APPDATA%/phonix/Phonix/config/debug.log.
@@ -107,6 +107,7 @@ fn main() -> eframe::Result<()> {
         let pipeline_overlay = Arc::clone(&shared_overlay);
         let server_ready = Arc::clone(&server_ready);
         let paste_guard = Arc::clone(&paste_guard);
+        let store = Arc::clone(&store);
         std::thread::Builder::new()
             .name("phonix-pipeline".into())
             .spawn(move || {
@@ -168,6 +169,7 @@ fn main() -> eframe::Result<()> {
                     let ov = Arc::clone(overlay);
                     let paste_guard = Arc::clone(paste_guard);
                     let last_done = Arc::clone(last_done);
+                    let store = Arc::clone(&store);
                     let prl = pre_roll_len;
                     let hwnd = target_hwnd;
                     let for_ld = long_dictate;
@@ -269,7 +271,8 @@ fn main() -> eframe::Result<()> {
                             .duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
                         last_done.store(now_ms, Ordering::Release);
                         dbg_log(&format!("transcription complete, last_done={now_ms}"));
-                        let _ = tx.try_send(AppEvent::Transcribed { text, raw, for_long_dictate: for_ld });
+                        store.lock().unwrap().push(Entry::new(text.clone(), raw));
+                        let _ = tx.try_send(AppEvent::Transcribed { text, for_long_dictate: for_ld });
                     });
                 };
 
