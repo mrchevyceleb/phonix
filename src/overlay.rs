@@ -1,17 +1,17 @@
-/// Native Windows always-on-top status pill.
-/// Shows recording / transcribing / cleaning-up state near the top-right corner.
-/// Uses UpdateLayeredWindow with a 32-bit ARGB bitmap for proper per-pixel alpha.
+/// Native always-on-top status pill.
+/// Shows recording / transcribing / cleaning / retrying / error state near the top-right corner.
+/// Uses UpdateLayeredWindow with a 32-bit ARGB bitmap on Windows for crisp per-pixel alpha.
 #[cfg(windows)]
 mod win {
-    use std::sync::atomic::{AtomicU8, Ordering};
-    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+    use std::sync::{Arc, Mutex};
 
     use windows::core::w;
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::Graphics::Gdi::*;
     use windows::Win32::UI::WindowsAndMessaging::*;
 
-    const WIDTH: i32 = 180;
+    const WIDTH: i32 = 220;
     const HEIGHT: i32 = 36;
     const CLASS_NAME: windows::core::PCWSTR = w!("PhonixRecOverlay");
 
@@ -20,46 +20,57 @@ mod win {
     pub const STATE_RECORDING: u8 = 1;
     pub const STATE_TRANSCRIBING: u8 = 2;
     pub const STATE_CLEANING: u8 = 3;
+    pub const STATE_RETRYING: u8 = 4;
+    pub const STATE_ERROR: u8 = 5;
 
     pub struct Overlay {
         state: Arc<AtomicU8>,
+        custom_label: Arc<Mutex<Option<String>>>,
+        revision: Arc<AtomicU64>,
     }
 
     unsafe impl Send for Overlay {}
+    unsafe impl Sync for Overlay {}
 
     impl Overlay {
         pub fn new() -> Option<Self> {
             let state = Arc::new(AtomicU8::new(STATE_HIDDEN));
+            let custom_label: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+            let revision = Arc::new(AtomicU64::new(0));
+
             let state2 = Arc::clone(&state);
+            let label2 = Arc::clone(&custom_label);
+            let rev2 = Arc::clone(&revision);
 
             std::thread::Builder::new()
                 .name("phonix-overlay".into())
                 .spawn(move || unsafe {
                     register_class();
                     let hwnd = create_window();
-                    if hwnd.0 == std::ptr::null_mut() {
+                    if hwnd.0.is_null() {
                         return;
                     }
 
-                    let mut prev_state = STATE_HIDDEN;
+                    let mut prev_rev = u64::MAX;
 
                     loop {
-                        let cur = state2.load(Ordering::Relaxed);
+                        let cur_rev = rev2.load(Ordering::Acquire);
+                        let cur = state2.load(Ordering::Acquire);
                         let visible = cur != STATE_HIDDEN;
                         let is_visible = IsWindowVisible(hwnd).as_bool();
 
-                        if visible && !is_visible {
-                            paint_layered(hwnd, cur);
-                            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                        } else if !visible && is_visible {
-                            let _ = ShowWindow(hwnd, SW_HIDE);
+                        if cur_rev != prev_rev || (visible != is_visible) {
+                            if visible {
+                                let label = label2.lock().ok().and_then(|g| g.clone());
+                                paint_layered(hwnd, cur, label.as_deref());
+                                if !is_visible {
+                                    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                                }
+                            } else if is_visible {
+                                let _ = ShowWindow(hwnd, SW_HIDE);
+                            }
+                            prev_rev = cur_rev;
                         }
-
-                        // If state changed while visible, repaint
-                        if cur != prev_state && visible {
-                            paint_layered(hwnd, cur);
-                        }
-                        prev_state = cur;
 
                         // Pump messages for this window
                         let mut msg = MSG::default();
@@ -68,16 +79,32 @@ mod win {
                             DispatchMessageW(&msg);
                         }
 
-                        std::thread::sleep(std::time::Duration::from_millis(30));
+                        std::thread::sleep(std::time::Duration::from_millis(25));
                     }
                 })
                 .ok()?;
 
-            Some(Self { state })
+            Some(Self {
+                state,
+                custom_label,
+                revision,
+            })
         }
 
         pub fn set_state(&self, s: u8) {
-            self.state.store(s, Ordering::Relaxed);
+            if let Ok(mut g) = self.custom_label.lock() {
+                *g = None;
+            }
+            self.state.store(s, Ordering::Release);
+            self.revision.fetch_add(1, Ordering::Release);
+        }
+
+        pub fn set_error(&self, msg: &str) {
+            if let Ok(mut g) = self.custom_label.lock() {
+                *g = Some(msg.to_string());
+            }
+            self.state.store(STATE_ERROR, Ordering::Release);
+            self.revision.fetch_add(1, Ordering::Release);
         }
     }
 
@@ -116,31 +143,32 @@ mod win {
     }
 
     /// Render the pill into a 32-bit ARGB bitmap and call UpdateLayeredWindow.
-    unsafe fn paint_layered(hwnd: HWND, state: u8) {
-        let (dot_r, dot_g, dot_b, label) = match state {
+    unsafe fn paint_layered(hwnd: HWND, state: u8, custom_label: Option<&str>) {
+        let (dot_r, dot_g, dot_b, default_label) = match state {
             STATE_RECORDING => (255u8, 70, 70, "Recording"),
             STATE_TRANSCRIBING => (255, 184, 64, "Transcribing\u{2026}"),
             STATE_CLEANING => (32, 160, 224, "Cleaning up\u{2026}"),
+            STATE_RETRYING => (255, 140, 40, "Retrying\u{2026}"),
+            STATE_ERROR => (255, 85, 85, "Dictation failed"),
             _ => (255, 70, 70, "Recording"),
         };
+        let label = custom_label.unwrap_or(default_label);
 
         let w = WIDTH as usize;
         let h = HEIGHT as usize;
         let mut pixels = vec![0u32; w * h];
 
-        // Pill radius = half the height
         let radius = h as f32 / 2.0;
 
-        // Fill pill-shaped background with per-pixel alpha
-        let bg_r: u8 = 30;
-        let bg_g: u8 = 30;
-        let bg_b: u8 = 30;
-        let bg_a: u8 = 220;
+        let (bg_r, bg_g, bg_b, bg_a): (u8, u8, u8, u8) = if state == STATE_ERROR {
+            (60, 22, 24, 232)
+        } else {
+            (30, 30, 30, 220)
+        };
 
         for y in 0..h {
             for x in 0..w {
                 if is_inside_pill(x as f32, y as f32, w as f32, h as f32, radius) {
-                    // Premultiplied alpha: each channel = channel * alpha / 255
                     let pa = bg_a as u32;
                     let pr = (bg_r as u32 * pa) / 255;
                     let pg = (bg_g as u32 * pa) / 255;
@@ -150,7 +178,7 @@ mod win {
             }
         }
 
-        // Draw the colored dot (circle) at left side
+        // Colored status dot on the left
         let dot_cx = 18.0_f32;
         let dot_cy = h as f32 / 2.0;
         let dot_radius = 6.0_f32;
@@ -158,18 +186,13 @@ mod win {
             for x in 0..w {
                 let dx = x as f32 - dot_cx;
                 let dy = y as f32 - dot_cy;
-                let dist = (dx * dx + dy * dy).sqrt();
-                if dist <= dot_radius {
-                    let a = 255u32;
-                    let r = dot_r as u32;
-                    let g = dot_g as u32;
-                    let b = dot_b as u32;
-                    pixels[y * w + x] = (a << 24) | (r << 16) | (g << 8) | b;
+                if dx * dx + dy * dy <= dot_radius * dot_radius {
+                    pixels[y * w + x] =
+                        (255u32 << 24) | ((dot_r as u32) << 16) | ((dot_g as u32) << 8) | (dot_b as u32);
                 }
             }
         }
 
-        // Render text using GDI onto the bitmap
         let screen_dc = GetDC(HWND(std::ptr::null_mut()));
         let mem_dc = CreateCompatibleDC(screen_dc);
 
@@ -187,25 +210,25 @@ mod win {
         };
 
         let mut bits_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
-        let dib = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)
-            .expect("CreateDIBSection");
+        let Ok(dib) = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) else {
+            let _ = DeleteDC(mem_dc);
+            ReleaseDC(HWND(std::ptr::null_mut()), screen_dc);
+            return;
+        };
 
         let old_bmp = SelectObject(mem_dc, dib);
 
-        // Copy our pixel buffer into the DIB
         std::ptr::copy_nonoverlapping(
             pixels.as_ptr() as *const u8,
             bits_ptr as *mut u8,
             w * h * 4,
         );
 
-        // Draw text with GDI (premultiplied white)
         let _ = SetBkMode(mem_dc, TRANSPARENT);
-        // Use white text - premultiplied at full alpha
         SetTextColor(mem_dc, windows::Win32::Foundation::COLORREF(0x00_FF_FF_FF));
 
         let font = CreateFontW(
-            16, 0, 0, 0, 600, 0, 0, 0, 0, 0, 0, 0, 0, w!("Segoe UI"),
+            15, 0, 0, 0, 600, 0, 0, 0, 0, 0, 0, 0, 0, w!("Segoe UI"),
         );
         let old_font = SelectObject(mem_dc, font);
 
@@ -213,44 +236,36 @@ mod win {
         let mut text_rect = windows::Win32::Foundation::RECT {
             left: 32,
             top: 0,
-            right: WIDTH - 8,
+            right: WIDTH - 12,
             bottom: HEIGHT,
         };
         DrawTextW(
             mem_dc,
             &mut text_buf,
             &mut text_rect,
-            DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
         );
 
         let _ = SelectObject(mem_dc, old_font);
+        // Critical: free GDI HFONT handle on every redraw to prevent GDI handle exhaustion
+        let _ = DeleteObject(font);
 
-        // Now we need to fix premultiplied alpha for the text pixels.
-        // GDI DrawText writes RGB but doesn't set alpha. We need to scan
-        // the bitmap and set alpha=255 for any pixel that GDI touched
-        // (where the pixel changed from what we had).
         let bmp_slice = std::slice::from_raw_parts_mut(bits_ptr as *mut u32, w * h);
         for i in 0..w * h {
             let current = bmp_slice[i];
             let original = pixels[i];
             if current != original {
-                // GDI wrote here. It writes non-premultiplied RGB with A=0.
-                // Extract the RGB that GDI wrote, blend with our background.
                 let gdi_r = (current >> 16) & 0xFF;
                 let gdi_g = (current >> 8) & 0xFF;
                 let gdi_b = current & 0xFF;
-
                 if gdi_r > 0 || gdi_g > 0 || gdi_b > 0 {
-                    // Text pixel: set full alpha, premultiplied
                     bmp_slice[i] = (255 << 24) | (gdi_r << 16) | (gdi_g << 8) | gdi_b;
                 } else {
-                    // GDI cleared it but didn't write text here, restore original
                     bmp_slice[i] = original;
                 }
             }
         }
 
-        // UpdateLayeredWindow
         let pt_src = windows::Win32::Foundation::POINT { x: 0, y: 0 };
         let size = windows::Win32::Foundation::SIZE { cx: WIDTH, cy: HEIGHT };
         let blend = BLENDFUNCTION {
@@ -281,20 +296,15 @@ mod win {
         ReleaseDC(HWND(std::ptr::null_mut()), screen_dc);
     }
 
-    /// Check if a point is inside a pill (stadium) shape.
     fn is_inside_pill(x: f32, y: f32, w: f32, h: f32, r: f32) -> bool {
         let r = r.min(w / 2.0).min(h / 2.0);
-        // The pill is a rectangle with semicircle caps on left and right
         if x >= r && x <= w - r {
-            // In the central rectangle
             y >= 0.0 && y < h
         } else if x < r {
-            // Left cap
             let dx = x - r;
             let dy = y - h / 2.0;
             dx * dx + dy * dy <= r * r
         } else {
-            // Right cap
             let dx = x - (w - r);
             let dy = y - h / 2.0;
             dx * dx + dy * dy <= r * r
@@ -314,46 +324,47 @@ mod win {
 #[cfg(windows)]
 pub use win::Overlay;
 #[cfg(windows)]
-pub use win::{STATE_CLEANING, STATE_HIDDEN, STATE_RECORDING, STATE_TRANSCRIBING};
+pub use win::{STATE_CLEANING, STATE_HIDDEN, STATE_RECORDING, STATE_RETRYING, STATE_TRANSCRIBING};
 
 #[cfg(target_os = "macos")]
 mod mac {
     use std::os::raw::c_void;
-    use std::sync::atomic::{AtomicU8, Ordering};
-    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+    use std::sync::{Arc, Mutex};
 
-    use cocoa::appkit::{
-        NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
-    };
+    use cocoa::appkit::{NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask};
     use cocoa::base::{id, nil, NO, YES};
     use cocoa::foundation::{NSAutoreleasePool, NSPoint, NSRect, NSSize, NSString};
     use objc::{class, msg_send, sel, sel_impl};
 
-    const WIDTH: f64 = 180.0;
+    const WIDTH: f64 = 220.0;
     const HEIGHT: f64 = 36.0;
 
     pub const STATE_HIDDEN: u8 = 0;
     pub const STATE_RECORDING: u8 = 1;
     pub const STATE_TRANSCRIBING: u8 = 2;
     pub const STATE_CLEANING: u8 = 3;
+    pub const STATE_RETRYING: u8 = 4;
+    pub const STATE_ERROR: u8 = 5;
 
     pub struct Overlay {
         state: Arc<AtomicU8>,
+        custom_label: Arc<Mutex<Option<String>>>,
+        revision: Arc<AtomicU64>,
     }
 
     unsafe impl Send for Overlay {}
-
-    // ── GCD helpers ──────────────────────────────────────────────────────────
+    unsafe impl Sync for Overlay {}
 
     extern "C" {
-        // dispatch_get_main_queue() is a C macro expanding to &_dispatch_main_q
         static _dispatch_main_q: u8;
-        fn dispatch_async_f(queue: *const u8, context: *mut c_void, work: extern "C" fn(*mut c_void));
+        fn dispatch_async_f(
+            queue: *const u8,
+            context: *mut c_void,
+            work: extern "C" fn(*mut c_void),
+        );
     }
 
-    /// Dispatch a closure to the main thread via GCD. All AppKit operations
-    /// must happen on the main thread; the polling thread uses this to
-    /// marshal show/hide/update calls safely.
     unsafe fn dispatch_on_main<F: FnOnce() + Send + 'static>(f: F) {
         extern "C" fn trampoline<F: FnOnce()>(ctx: *mut c_void) {
             unsafe { Box::from_raw(ctx as *mut F)() }
@@ -363,36 +374,35 @@ mod mac {
         dispatch_async_f(main_queue, ctx, trampoline::<F>);
     }
 
-    // ── Overlay ──────────────────────────────────────────────────────────────
-
     impl Overlay {
-        /// Create the overlay. Must be called from the main thread (before
-        /// eframe::run_native takes over) so NSWindow creation is safe.
         pub fn new() -> Option<Self> {
             let state = Arc::new(AtomicU8::new(STATE_HIDDEN));
-            let state2 = Arc::clone(&state);
+            let custom_label: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+            let revision = Arc::new(AtomicU64::new(0));
 
-            // Create window on the main thread (we are on it right now).
+            let state2 = Arc::clone(&state);
+            let label2 = Arc::clone(&custom_label);
+            let rev2 = Arc::clone(&revision);
+
             let (window, view) = unsafe { create_overlay_window() };
-            // Cast to usize so they're Send-safe across threads.
-            // The pointers are only dereferenced back on the main thread via GCD.
             let w_ptr = window as usize;
             let v_ptr = view as usize;
 
-            // Background thread polls the atomic state and dispatches
-            // AppKit show/hide/update calls to the main thread via GCD.
             std::thread::Builder::new()
                 .name("phonix-overlay".into())
                 .spawn(move || {
                     let mut prev_state = STATE_HIDDEN;
+                    let mut prev_rev = u64::MAX;
 
                     loop {
-                        let cur = state2.load(Ordering::Relaxed);
+                        let cur_rev = rev2.load(Ordering::Acquire);
+                        let cur = state2.load(Ordering::Acquire);
 
-                        if cur != prev_state {
+                        if cur_rev != prev_rev {
                             let visible = cur != STATE_HIDDEN;
                             let was_visible = prev_state != STATE_HIDDEN;
                             let state_val = cur;
+                            let label = label2.lock().ok().and_then(|g| g.clone());
 
                             unsafe {
                                 dispatch_on_main(move || {
@@ -400,33 +410,49 @@ mod mac {
                                     let v = v_ptr as id;
                                     let _pool = NSAutoreleasePool::new(nil);
                                     if visible && !was_visible {
-                                        update_pill_view(v, state_val);
+                                        update_pill_view(v, state_val, label.as_deref());
                                         let _: () = msg_send![w, orderFrontRegardless];
                                     } else if !visible && was_visible {
                                         let _: () = msg_send![w, orderOut: nil];
                                     } else if visible {
-                                        update_pill_view(v, state_val);
+                                        update_pill_view(v, state_val, label.as_deref());
                                         let _: () = msg_send![v, setNeedsDisplay: YES];
                                     }
                                 });
                             }
                             prev_state = cur;
+                            prev_rev = cur_rev;
                         }
 
-                        std::thread::sleep(std::time::Duration::from_millis(30));
+                        std::thread::sleep(std::time::Duration::from_millis(25));
                     }
                 })
                 .ok()?;
 
-            Some(Self { state })
+            Some(Self {
+                state,
+                custom_label,
+                revision,
+            })
         }
 
         pub fn set_state(&self, s: u8) {
-            self.state.store(s, Ordering::Relaxed);
+            if let Ok(mut g) = self.custom_label.lock() {
+                *g = None;
+            }
+            self.state.store(s, Ordering::Release);
+            self.revision.fetch_add(1, Ordering::Release);
+        }
+
+        pub fn set_error(&self, msg: &str) {
+            if let Ok(mut g) = self.custom_label.lock() {
+                *g = Some(msg.to_string());
+            }
+            self.state.store(STATE_ERROR, Ordering::Release);
+            self.revision.fetch_add(1, Ordering::Release);
         }
     }
 
-    /// Create the NSWindow + content view on the current (main) thread.
     unsafe fn create_overlay_window() -> (id, id) {
         let _pool = NSAutoreleasePool::new(nil);
 
@@ -435,7 +461,7 @@ mod mac {
         let screen_w = screen_frame.size.width;
 
         let x = screen_w - WIDTH - 20.0;
-        let y = screen_frame.size.height - HEIGHT - 12.0; // macOS origin is bottom-left
+        let y = screen_frame.size.height - HEIGHT - 12.0;
 
         let frame = NSRect::new(NSPoint::new(x, y), NSSize::new(WIDTH, HEIGHT));
         let style = NSWindowStyleMask::NSBorderlessWindowMask;
@@ -446,7 +472,7 @@ mod mac {
             NO,
         );
 
-        window.setLevel_(20); // kCGStatusWindowLevel
+        window.setLevel_(20);
         window.setOpaque_(NO);
         let clear: id = msg_send![class!(NSColor), clearColor];
         window.setBackgroundColor_(clear);
@@ -463,7 +489,6 @@ mod mac {
         (window, view)
     }
 
-    /// Create the layer-backed pill view with dot + text sublayers.
     unsafe fn create_pill_view() -> id {
         let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(WIDTH, HEIGHT));
         let view: id = msg_send![class!(NSView), alloc];
@@ -479,7 +504,6 @@ mod mac {
         let cg_color: id = msg_send![bg_color, CGColor];
         let _: () = msg_send![layer, setBackgroundColor: cg_color];
 
-        // Dot sublayer (index 0)
         let dot_layer: id = msg_send![class!(CALayer), layer];
         let dot_size = 12.0_f64;
         let dot_frame = NSRect::new(
@@ -493,7 +517,6 @@ mod mac {
         let _: () = msg_send![dot_layer, setBackgroundColor: red_cg];
         let _: () = msg_send![layer, addSublayer: dot_layer];
 
-        // Text sublayer (index 1)
         let text_layer: id = msg_send![class!(CATextLayer), layer];
         let text_frame = NSRect::new(
             NSPoint::new(30.0, 0.0),
@@ -506,7 +529,7 @@ mod mac {
         let white_cg: id = msg_send![white, CGColor];
         let _: () = msg_send![text_layer, setForegroundColor: white_cg];
         let _: () = msg_send![text_layer, setAlignmentMode: NSString::alloc(nil).init_str("left")];
-        let _: () = msg_send![text_layer, setContentsScale: 2.0f64]; // Retina
+        let _: () = msg_send![text_layer, setContentsScale: 2.0f64];
         let _: () = msg_send![text_layer, setTruncationMode: NSString::alloc(nil).init_str("end")];
         let font: id = msg_send![class!(NSFont), systemFontOfSize:font_size weight:0.4];
         let _: () = msg_send![text_layer, setFont: font];
@@ -515,8 +538,7 @@ mod mac {
         view
     }
 
-    /// Update the pill view's dot color and label text based on state.
-    unsafe fn update_pill_view(view: id, state: u8) {
+    unsafe fn update_pill_view(view: id, state: u8, custom_label: Option<&str>) {
         let layer: id = msg_send![view, layer];
         let sublayers: id = msg_send![layer, sublayers];
         let count: usize = msg_send![sublayers, count];
@@ -527,12 +549,15 @@ mod mac {
         let dot_layer: id = msg_send![sublayers, objectAtIndex: 0usize];
         let text_layer: id = msg_send![sublayers, objectAtIndex: 1usize];
 
-        let (r, g, b, label) = match state {
-            STATE_RECORDING => (255.0/255.0, 70.0/255.0, 70.0/255.0, "Recording"),
-            STATE_TRANSCRIBING => (255.0/255.0, 184.0/255.0, 64.0/255.0, "Transcribing\u{2026}"),
-            STATE_CLEANING => (32.0/255.0, 160.0/255.0, 224.0/255.0, "Cleaning up\u{2026}"),
-            _ => (255.0/255.0, 70.0/255.0, 70.0/255.0, "Recording"),
+        let (r, g, b, default_label) = match state {
+            STATE_RECORDING => (255.0 / 255.0, 70.0 / 255.0, 70.0 / 255.0, "Recording"),
+            STATE_TRANSCRIBING => (255.0 / 255.0, 184.0 / 255.0, 64.0 / 255.0, "Transcribing\u{2026}"),
+            STATE_CLEANING => (32.0 / 255.0, 160.0 / 255.0, 224.0 / 255.0, "Cleaning up\u{2026}"),
+            STATE_RETRYING => (255.0 / 255.0, 140.0 / 255.0, 40.0 / 255.0, "Retrying\u{2026}"),
+            STATE_ERROR => (255.0 / 255.0, 85.0 / 255.0, 85.0 / 255.0, "Dictation failed"),
+            _ => (255.0 / 255.0, 70.0 / 255.0, 70.0 / 255.0, "Recording"),
         };
+        let label = custom_label.unwrap_or(default_label);
 
         let color: id = msg_send![class!(NSColor), colorWithRed:r green:g blue:b alpha:1.0f64];
         let cg_color: id = msg_send![color, CGColor];
@@ -546,7 +571,7 @@ mod mac {
 #[cfg(target_os = "macos")]
 pub use mac::Overlay;
 #[cfg(target_os = "macos")]
-pub use mac::{STATE_CLEANING, STATE_HIDDEN, STATE_RECORDING, STATE_TRANSCRIBING};
+pub use mac::{STATE_CLEANING, STATE_HIDDEN, STATE_RECORDING, STATE_RETRYING, STATE_TRANSCRIBING};
 
 #[cfg(not(any(windows, target_os = "macos")))]
 pub struct Overlay;
@@ -559,6 +584,8 @@ pub const STATE_RECORDING: u8 = 1;
 pub const STATE_TRANSCRIBING: u8 = 2;
 #[cfg(not(any(windows, target_os = "macos")))]
 pub const STATE_CLEANING: u8 = 3;
+#[cfg(not(any(windows, target_os = "macos")))]
+pub const STATE_RETRYING: u8 = 4;
 
 #[cfg(not(any(windows, target_os = "macos")))]
 impl Overlay {
@@ -566,4 +593,5 @@ impl Overlay {
         Some(Self)
     }
     pub fn set_state(&self, _s: u8) {}
+    pub fn set_error(&self, _msg: &str) {}
 }

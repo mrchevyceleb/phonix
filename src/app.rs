@@ -88,11 +88,10 @@ pub struct PhonixApp {
     // System tray (lives on the main thread)
     tray: Option<tray_icon::TrayIcon>,
 
-    // Native always-on-top recording overlay (shared with pipeline thread)
-    overlay: Arc<std::sync::OnceLock<crate::overlay::Overlay>>,
-
-    // Track the record key at startup so we can show a restart warning on change
+    // Track startup settings that require restart to take effect
     startup_record_key: String,
+    startup_whisper_provider: crate::config::WhisperProvider,
+    startup_local_model_size: LocalModelSize,
 
     // Request focus on the Long Dictate text area after clicking Start
     focus_long_dictate_text: bool,
@@ -139,7 +138,8 @@ impl PhonixApp {
         cmd_tx: Sender<PipelineCmd>,
         tray: Option<tray_icon::TrayIcon>,
         tray_menu_ids: Option<crate::TrayMenuIds>,
-        overlay: Arc<std::sync::OnceLock<crate::overlay::Overlay>>,
+        activate_event_handle: usize,
+        whisper_server: Option<Arc<Mutex<crate::server::WhisperServer>>>,
     ) -> Self {
         Self::setup_theme(&cc.egui_ctx);
 
@@ -181,6 +181,7 @@ impl PhonixApp {
                 ctx.request_repaint();
             };
 
+            let quit_server = whisper_server;
             std::thread::Builder::new()
                 .name("phonix-tray-events".into())
                 .spawn(move || loop {
@@ -197,7 +198,12 @@ impl PhonixApp {
                     while let Ok(event) = tray_icon::menu::MenuEvent::receiver().try_recv() {
                         if let Some(ref qid) = quit_id {
                             if event.id == *qid {
-                                crate::server::WhisperServer::kill_stale();
+                                // Stop ONLY the exact child server this Phonix instance spawned.
+                                if let Some(ref srv) = quit_server {
+                                    if let Ok(mut s) = srv.lock() {
+                                        s.stop();
+                                    }
+                                }
                                 std::process::exit(0);
                             }
                         }
@@ -207,11 +213,18 @@ impl PhonixApp {
                             }
                         }
                     }
+
+                    // Activation signal from a duplicate launch (Windows single-instance)
+                    if poll_activate_event(activate_event_handle) {
+                        open_window();
+                    }
                 })
                 .expect("failed to spawn tray event thread");
         }
 
         let startup_record_key = config.record_key.clone();
+        let startup_whisper_provider = config.whisper_provider.clone();
+        let startup_local_model_size = config.local_model_size.clone();
         let initial_status = format!("Ready - hold {} to dictate", hotkey::format_hotkey_display(&config.record_key));
         Self {
             store,
@@ -227,8 +240,9 @@ impl PhonixApp {
             event_tx,
             cmd_tx,
             tray,
-            overlay,
             startup_record_key,
+            startup_whisper_provider,
+            startup_local_model_size,
             force_quit: false,
             focus_long_dictate_text: false,
             listening_for_key: false,
@@ -333,26 +347,16 @@ impl eframe::App for PhonixApp {
                     self.is_recording = true;
                     self.status = "Recording...".into();
                     self.set_tray_recording(true);
-                    if let Some(ov) = self.overlay.get() {
-                        ov.set_state(crate::overlay::STATE_RECORDING);
-                    }
-                    // Sound played in pipeline thread for lower latency
+                    // Overlay and sound are owned exclusively by the pipeline thread
                 }
                 AppEvent::RecordingStopped => {
                     self.is_recording = false;
                     self.status = "Transcribing...".into();
                     self.set_tray_recording(false);
-                    if let Some(ov) = self.overlay.get() {
-                        ov.set_state(crate::overlay::STATE_TRANSCRIBING);
-                    }
-                    // Sound played in pipeline thread for lower latency
                 }
                 // History is saved by the pipeline, so it persists even while hidden.
                 AppEvent::Transcribed { text, for_long_dictate } => {
                     self.status = format!("Ready - hold {} to dictate", hotkey::format_hotkey_display(&self.config.record_key));
-                    if let Some(ov) = self.overlay.get() {
-                        ov.set_state(crate::overlay::STATE_HIDDEN);
-                    }
                     if for_long_dictate {
                         if !self.long_dictate_text.is_empty() {
                             self.long_dictate_text.push(' ');
@@ -362,21 +366,9 @@ impl eframe::App for PhonixApp {
                     }
                 }
                 AppEvent::StatusUpdate(ref s) => {
-                    if let Some(ov) = self.overlay.get() {
-                        if s.contains("Cleaning") {
-                            ov.set_state(crate::overlay::STATE_CLEANING);
-                        } else if s.contains("Transcribing") {
-                            ov.set_state(crate::overlay::STATE_TRANSCRIBING);
-                        } else if s.contains("Ready") {
-                            ov.set_state(crate::overlay::STATE_HIDDEN);
-                        }
-                    }
                     self.status = s.clone();
                 }
                 AppEvent::Error(e) => {
-                    if let Some(ov) = self.overlay.get() {
-                        ov.set_state(crate::overlay::STATE_HIDDEN);
-                    }
                     self.status = format!("Error: {e}");
                 }
                 AppEvent::UpdateAvailable { version, url, download_url } => {
@@ -1285,6 +1277,28 @@ impl PhonixApp {
                                     })
                                     .rounding(egui::Rounding::same(6.0));
                                     if ui.add(btn).clicked() {
+                                        // Sync the CURRENT shared API key (including if cleared) into
+                                        // Cleanup when Whisper leaves the same cloud provider so
+                                        // Cleanup keeps working and never resurrects a revoked key.
+                                        if self.config.cleanup_shares_whisper_key()
+                                            && provider != self.config.whisper_provider
+                                        {
+                                            self.config.cleanup_api_key =
+                                                self.config.whisper_api_key.clone();
+                                        }
+                                        // Prevent a Groq key from being forwarded to OpenAI (or vice versa),
+                                        // including across Groq -> Local -> OpenAI, while still letting a
+                                        // user toggle Groq <-> Local without losing their Groq key.
+                                        let key_mismatches_provider = match (&self.config.whisper_provider, &provider) {
+                                            (WhisperProvider::Groq, WhisperProvider::OpenAI)
+                                            | (WhisperProvider::OpenAI, WhisperProvider::Groq) => true,
+                                            (_, WhisperProvider::OpenAI) => self.config.whisper_api_key.starts_with("gsk_"),
+                                            (_, WhisperProvider::Groq) => self.config.whisper_api_key.starts_with("sk-"),
+                                            _ => false,
+                                        };
+                                        if key_mismatches_provider {
+                                            self.config.whisper_api_key.clear();
+                                        }
                                         self.config.whisper_provider = provider;
                                         self.config.whisper_url_override.clear();
                                         self.config.whisper_model_override.clear();
@@ -1314,7 +1328,7 @@ impl PhonixApp {
                                     RichText::new("Model size")
                                         .color(Theme::TEXT_SECONDARY),
                                 );
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     for size in LocalModelSize::all() {
                                         let selected = self.config.local_model_size == *size;
                                         let text_color = if selected { Color32::WHITE } else { Theme::TEXT_SECONDARY };
@@ -1350,8 +1364,16 @@ impl PhonixApp {
                             ui.label(
                                 RichText::new("Model").color(Theme::TEXT_SECONDARY),
                             );
+                            let displayed_model = if self.config.whisper_provider
+                                == crate::config::WhisperProvider::Local
+                                && self.config.whisper_model_override.is_empty()
+                            {
+                                self.config.local_model_size.arg()
+                            } else {
+                                self.config.whisper_model()
+                            };
                             ui.label(
-                                RichText::new(self.config.whisper_model())
+                                RichText::new(displayed_model)
                                     .small()
                                     .color(Theme::TEXT_MUTED),
                             );
@@ -1464,6 +1486,11 @@ impl PhonixApp {
                                     })
                                     .rounding(egui::Rounding::same(6.0));
                                     if ui.add(btn).clicked() {
+                                        if provider != self.config.cleanup_provider {
+                                            // Prevent a key from one cloud provider leaking to another
+                                            // (including across Groq -> Local -> OpenAI transitions).
+                                            self.config.cleanup_api_key.clear();
+                                        }
                                         self.config.cleanup_provider = provider;
                                         self.config.cleanup_url_override.clear();
                                         self.config.cleanup_model_override.clear();
@@ -1593,13 +1620,34 @@ impl PhonixApp {
                 }
             });
 
-            if self.config.record_key != self.startup_record_key {
+            let leaving_local = self.startup_whisper_provider
+                == crate::config::WhisperProvider::Local
+                && self.config.whisper_provider != crate::config::WhisperProvider::Local;
+            let entering_or_changing_local = self.config.whisper_provider
+                == crate::config::WhisperProvider::Local
+                && (self.startup_whisper_provider != crate::config::WhisperProvider::Local
+                    || self.config.local_model_size != self.startup_local_model_size);
+            let local_changed = leaving_local || entering_or_changing_local;
+
+            if self.config.record_key != self.startup_record_key || local_changed {
                 ui.add_space(8.0);
-                ui.label(
-                    RichText::new(format!(
+                let msg = if self.config.record_key != self.startup_record_key && local_changed {
+                    "⚠ Record key and local Whisper changes take effect after restarting Phonix."
+                        .to_string()
+                } else if leaving_local {
+                    "⚠ Whisper provider switched away from Local. Save and restart Phonix to stop the local server."
+                        .to_string()
+                } else if entering_or_changing_local {
+                    "⚠ Local Whisper provider/model changed. Save and restart Phonix to start/reload the local GPU server."
+                        .to_string()
+                } else {
+                    format!(
                         "⚠ Record key changed to {}. Restart the app for it to take effect.",
                         hotkey::format_hotkey_display(&self.config.record_key),
-                    ))
+                    )
+                };
+                ui.label(
+                    RichText::new(msg)
                         .small()
                         .color(Color32::from_rgb(255, 190, 60)),
                 );
@@ -1633,19 +1681,43 @@ fn native_window_handle(cc: &eframe::CreationContext) -> isize {
 #[cfg(windows)]
 fn restore_native_window(hwnd: isize) {
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{SetForegroundWindow, ShowWindow, SW_RESTORE};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+    };
     if hwnd == 0 {
         return;
     }
     let h = HWND(hwnd as *mut std::ffi::c_void);
     unsafe {
-        let _ = ShowWindow(h, SW_RESTORE);
+        // Only call SW_RESTORE if minimized — calling it on a maximized window
+        // un-maximizes it. Use SW_SHOW for hidden normal/maximized windows.
+        if IsIconic(h).as_bool() {
+            let _ = ShowWindow(h, SW_RESTORE);
+        } else {
+            let _ = ShowWindow(h, SW_SHOW);
+        }
         let _ = SetForegroundWindow(h);
     }
 }
 
 #[cfg(not(windows))]
 fn restore_native_window(_hwnd: isize) {}
+
+#[cfg(windows)]
+fn poll_activate_event(handle: usize) -> bool {
+    use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::WaitForSingleObject;
+    if handle == 0 {
+        return false;
+    }
+    let h = HANDLE(handle as *mut std::ffi::c_void);
+    unsafe { WaitForSingleObject(h, 0) == WAIT_OBJECT_0 }
+}
+
+#[cfg(not(windows))]
+fn poll_activate_event(_handle: usize) -> bool {
+    false
+}
 
 fn truncate(s: &str, max: usize) -> String {
     if s.len() <= max {

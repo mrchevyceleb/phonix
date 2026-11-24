@@ -55,6 +55,7 @@ pub enum LocalModelSize {
     Base,
     Small,
     Medium,
+    Large,
 }
 
 impl Default for LocalModelSize {
@@ -68,8 +69,9 @@ impl LocalModelSize {
         match self {
             Self::Tiny => "Tiny (fastest)",
             Self::Base => "Base",
-            Self::Small => "Small (recommended)",
-            Self::Medium => "Medium (slow on CPU)",
+            Self::Small => "Small (fast)",
+            Self::Medium => "Medium (balanced)",
+            Self::Large => "Large v3 (best, GPU)",
         }
     }
 
@@ -77,8 +79,9 @@ impl LocalModelSize {
         match self {
             Self::Tiny => "tiny",
             Self::Base => "base",
-            Self::Small => "small",
-            Self::Medium => "medium",
+            Self::Small => "small.en",
+            Self::Medium => "medium.en",
+            Self::Large => "large-v3",
         }
     }
 
@@ -88,6 +91,7 @@ impl LocalModelSize {
             LocalModelSize::Base,
             LocalModelSize::Small,
             LocalModelSize::Medium,
+            LocalModelSize::Large,
         ]
     }
 }
@@ -125,13 +129,13 @@ impl CleanupProvider {
         match self {
             Self::Groq => "https://api.groq.com/openai/v1",
             Self::OpenAI => "https://api.openai.com/v1",
-            Self::Local => "http://localhost:1234/v1",
+            Self::Local => "http://127.0.0.1:1234/v1",
         }
     }
 
     pub fn model(&self) -> &str {
         match self {
-            Self::Groq => "llama-3.1-8b-instant",
+            Self::Groq => "openai/gpt-oss-20b",
             Self::OpenAI => "gpt-4o-mini",
             Self::Local => "local-model",
         }
@@ -151,13 +155,13 @@ impl WhisperProvider {
         match self {
             Self::Groq => "https://api.groq.com/openai/v1",
             Self::OpenAI => "https://api.openai.com/v1",
-            Self::Local => "http://localhost:8080",
+            Self::Local => "http://127.0.0.1:8080",
         }
     }
 
     pub fn model(&self) -> &str {
         match self {
-            Self::Groq => "whisper-large-v3",
+            Self::Groq => "whisper-large-v3-turbo",
             Self::OpenAI => "whisper-1",
             Self::Local => "whisper-1", // whisper.cpp server uses this name
         }
@@ -171,7 +175,7 @@ impl WhisperProvider {
         match self {
             Self::Groq => "Groq (free, fast)",
             Self::OpenAI => "OpenAI",
-            Self::Local => "Local (whisper.cpp server)",
+            Self::Local => "Local (GPU / faster-whisper)",
         }
     }
 }

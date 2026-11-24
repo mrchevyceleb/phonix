@@ -6,6 +6,8 @@ pub enum HotkeyEvent {
     /// moment of the keypress — so we can restore focus before pasting.
     RecordStart { target_hwnd: u64 },
     RecordStop,
+    /// User pressed the hotkey while the local Whisper server is still booting.
+    ServerNotReady,
 }
 
 /// All supported push-to-talk keys as `(config_name, display_label)`.
@@ -151,6 +153,7 @@ pub fn start_polling(
     key_name: String,
     tx: Sender<HotkeyEvent>,
     paste_guard: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    server_ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
     use std::sync::atomic::Ordering;
 
@@ -161,49 +164,65 @@ pub fn start_polling(
                 .split('+')
                 .map(|k| vk_for_name(k.trim()))
                 .collect();
+            // Whether the user is physically holding a press we already handled
             let mut held = false;
-            // Cooldown after RecordStop to ignore ghost keypresses caused by
-            // SetForegroundWindow / SendInput during paste (prevents double-fire).
+            // Whether we emitted RecordStart and MUST emit the matching RecordStop
+            let mut poller_recording = false;
             let mut cooldown_until: Option<std::time::Instant> = None;
 
             loop {
                 let pressed = vks.iter().all(|&vk| is_key_down(vk));
 
-                // Suppress all events while paste is in progress (or cooling down).
-                // Do NOT reset `held` here -- we want to preserve the held/released
-                // state so that when the guard clears we don't see a stale key-down
-                // as a new press. Instead, track the physical state silently.
-                if paste_guard.load(Ordering::Relaxed) {
-                    // Track physical state but don't emit events
-                    held = pressed;
-                    std::thread::sleep(std::time::Duration::from_millis(20));
+                // If we already emitted RecordStart, NEVER let paste_guard or
+                // cooldown suppress the matching RecordStop when the user releases.
+                if poller_recording {
+                    if !pressed {
+                        poller_recording = false;
+                        held = false;
+                        let _ = tx.try_send(HotkeyEvent::RecordStop);
+                        cooldown_until = Some(
+                            std::time::Instant::now() + std::time::Duration::from_millis(120),
+                        );
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(15));
                     continue;
                 }
 
-                // Skip events during cooldown (also track physical state silently)
+                // While paste is in progress (or settling), defer new starts without
+                // latching `held` — so a real press held across paste completion
+                // begins recording immediately once paste_guard clears.
+                if paste_guard.load(Ordering::Acquire) {
+                    held = false;
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                    continue;
+                }
+
+                // Brief release debounce: wait out key bounce without latching `held`
+                // so a genuine re-press held past 120ms is never silently swallowed.
                 if let Some(deadline) = cooldown_until {
                     if std::time::Instant::now() < deadline {
-                        held = pressed;
-                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        std::thread::sleep(std::time::Duration::from_millis(15));
                         continue;
                     }
                     cooldown_until = None;
                 }
 
                 if pressed && !held {
-                    held = true;
-                    let hwnd = get_foreground_window();
-                    let _ = tx.try_send(HotkeyEvent::RecordStart { target_hwnd: hwnd });
+                    if !server_ready.load(Ordering::Acquire) {
+                        held = true;
+                        let _ = tx.try_send(HotkeyEvent::ServerNotReady);
+                    } else {
+                        held = true;
+                        poller_recording = true;
+                        let hwnd = get_foreground_window();
+                        let _ = tx.try_send(HotkeyEvent::RecordStart { target_hwnd: hwnd });
+                    }
                 } else if !pressed && held {
+                    // Release after ServerNotReady press
                     held = false;
-                    let _ = tx.try_send(HotkeyEvent::RecordStop);
-                    // 500ms cooldown: paste takes ~150ms focus + typing time.
-                    // Any ghost keypress from SetForegroundWindow happens within
-                    // the first ~100ms, so 500ms is safely beyond that.
-                    cooldown_until = Some(std::time::Instant::now() + std::time::Duration::from_millis(500));
                 }
 
-                std::thread::sleep(std::time::Duration::from_millis(20));
+                std::thread::sleep(std::time::Duration::from_millis(15));
             }
         })
         .expect("failed to spawn hotkey thread");

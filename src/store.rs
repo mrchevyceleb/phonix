@@ -15,12 +15,17 @@ pub struct Entry {
 }
 
 impl Entry {
+    #[allow(dead_code)]
     pub fn new(text: String, raw: String) -> Self {
+        Self::with_timestamp(text, raw, Local::now())
+    }
+
+    pub fn with_timestamp(text: String, raw: String, timestamp: DateTime<Local>) -> Self {
         Self {
             id: uuid::Uuid::new_v4().to_string(),
             text,
             raw,
-            timestamp: Local::now(),
+            timestamp,
         }
     }
 }
@@ -54,10 +59,17 @@ impl Store {
         Ok(())
     }
 
-    pub fn push(&mut self, entry: Entry) {
-        self.entries.insert(0, entry); // newest first
+    pub fn push(&mut self, entry: Entry) -> Result<()> {
+        // Insert newest-first by recording timestamp so concurrent transcriptions
+        // always appear in exact recording order even if persisted immediately on completion.
+        let pos = self
+            .entries
+            .iter()
+            .position(|existing| entry.timestamp >= existing.timestamp)
+            .unwrap_or(self.entries.len());
+        self.entries.insert(pos, entry);
         self.entries.truncate(500);
-        let _ = self.save();
+        self.save()
     }
 
     pub fn remove(&mut self, id: &str) {

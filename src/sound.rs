@@ -184,6 +184,21 @@ pub fn play_preview(preset: &SoundPreset) {
     }
 }
 
+/// Play a subtle two-tone descending error cue when a dictation fails or mic is silent.
+pub fn play_error_with_preset(preset: &SoundPreset) {
+    if *preset == SoundPreset::Off {
+        return;
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        let mut pcm = silence_samples(15);
+        pcm.extend_from_slice(&tone_samples(330.0, 55, 0.25));
+        pcm.extend_from_slice(&silence_samples(25));
+        pcm.extend_from_slice(&tone_samples(247.0, 75, 0.25));
+        play_wav_async(wrap_wav(&pcm));
+    }
+}
+
 #[cfg(windows)]
 fn play_wav_async(wav: Vec<u8>) {
     std::thread::spawn(move || {

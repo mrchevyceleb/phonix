@@ -1,44 +1,172 @@
-use anyhow::Result;
+use anyhow::{anyhow, Result};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+
+/// Typed result of a paste attempt so the UI never misreports a clipboard write
+/// failure as "Copied to clipboard".
+pub enum PasteOutcome {
+    Pasted,
+    /// Could not safely inject into the target window, so the dictation was
+    /// verified-written to the clipboard for manual paste.
+    CopiedToClipboard(String),
+}
+
+pub fn manual_paste_pill() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Copied — press Cmd+V"
+    } else {
+        "Copied — press Ctrl+V"
+    }
+}
+
+/// Single clipboard owner across overlapping pastes.
+/// Preserves the user's TRUE pre-dictation clipboard snapshot ONLY while the OS
+/// clipboard sequence counter still matches our previous temporary write.
+struct ClipboardOwnerState {
+    original: Option<String>,
+    generation: u64,
+    expected_change_count: u64,
+}
+
+fn clipboard_owner() -> &'static Mutex<ClipboardOwnerState> {
+    static OWNER: OnceLock<Mutex<ClipboardOwnerState>> = OnceLock::new();
+    OWNER.get_or_init(|| {
+        Mutex::new(ClipboardOwnerState {
+            original: None,
+            generation: 0,
+            expected_change_count: 0,
+        })
+    })
+}
 
 /// Paste text into the window that was focused when recording started.
-///
-/// Strategy:
-///   1. Restore focus to `target_hwnd` (the window active at key-press time)
-///   2. Flush all modifier keys (prevents ghost Ctrl/Alt state)
-///   3. Copy text to clipboard, then simulate Ctrl+V
-pub fn paste(text: &str, target_hwnd: u64) -> Result<()> {
-    // Only refocus (and wait for it) if the user switched windows meanwhile.
-    if target_hwnd != 0 && focus_window(target_hwnd) {
-        std::thread::sleep(std::time::Duration::from_millis(150));
+pub fn paste(text: &str, target_hwnd: u64) -> Result<PasteOutcome> {
+    type_text(text, target_hwnd)
+}
+
+/// Write `text` to the clipboard with retries so transient lock contention
+/// (Clipboard History, Electron apps, browsers) never silently drops text.
+/// If `preserve_for_restore` is true, reuses a pending pre-dictation snapshot
+/// ONLY if the OS clipboard sequence counter still matches our prior temporary
+/// write; otherwise snapshots the user's current clipboard fresh.
+fn write_clipboard_owned(text: &str, preserve_for_restore: bool) -> Result<(u64, u64)> {
+    use arboard::Clipboard;
+
+    let mut owner = clipboard_owner().lock().unwrap();
+
+    if preserve_for_restore {
+        let cur_seq = clipboard_change_count();
+        let still_holding_our_temp =
+            owner.original.is_some() && cur_seq == owner.expected_change_count;
+        if !still_holding_our_temp {
+            // Snapshot and verify the OS sequence did not change mid-read
+            let pre_seq = clipboard_change_count();
+            let snap = Clipboard::new().ok().and_then(|mut cb| cb.get_text().ok());
+            if clipboard_change_count() == pre_seq {
+                owner.original = snap;
+            } else {
+                owner.original = Clipboard::new().ok().and_then(|mut cb| cb.get_text().ok());
+            }
+        }
+    } else {
+        owner.original = None;
     }
 
-    type_text(text);
-    Ok(())
+    let mut last_err = String::new();
+    let mut wrote = false;
+    for attempt in 0..6 {
+        match Clipboard::new().and_then(|mut cb| cb.set_text(text)) {
+            Ok(()) => {
+                wrote = true;
+                break;
+            }
+            Err(e) => {
+                last_err = e.to_string();
+                if attempt < 5 {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+            }
+        }
+    }
+    if !wrote {
+        return Err(anyhow!("Clipboard write failed after 6 attempts: {last_err}"));
+    }
+
+    owner.generation = owner.generation.wrapping_add(1);
+    let seq = clipboard_change_count();
+    owner.expected_change_count = seq;
+    Ok((owner.generation, seq))
+}
+
+/// Cancel any pending clipboard restoration so the current dictation remains on
+/// the clipboard for the user to paste manually.
+fn keep_current_clipboard() {
+    let mut owner = clipboard_owner().lock().unwrap();
+    owner.original = None;
+    owner.generation = owner.generation.wrapping_add(1);
+}
+
+/// Restore previous clipboard contents asynchronously after 250ms, ONLY if no
+/// newer paste occurred AND the OS clipboard sequence counter is untouched.
+fn schedule_clipboard_restore(my_gen: u64, expected_seq: u64) {
+    std::thread::spawn(move || {
+        use arboard::Clipboard;
+        std::thread::sleep(Duration::from_millis(250));
+        let mut owner = clipboard_owner().lock().unwrap();
+        if owner.generation != my_gen {
+            return;
+        }
+        if clipboard_change_count() != expected_seq {
+            owner.original = None;
+            return;
+        }
+        if let Some(old_text) = owner.original.take() {
+            if let Ok(mut cb) = Clipboard::new() {
+                let _ = cb.set_text(&old_text);
+            }
+        }
+    });
 }
 
 // ── Windows implementation ────────────────────────────────────────────────────
 
-/// Bring `hwnd` to the foreground. Returns false if it already was.
 #[cfg(windows)]
-fn focus_window(hwnd: u64) -> bool {
+fn clipboard_change_count() -> u64 {
+    use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
+    unsafe { GetClipboardSequenceNumber() as u64 }
+}
+
+/// Bring `hwnd` to the foreground if needed, using non-blocking `ShowWindowAsync`
+/// so an unresponsive minimized target can never hang the paste thread.
+#[cfg(windows)]
+fn focus_window(hwnd: u64) -> Result<bool> {
     use windows::Win32::Foundation::HWND as WinHWND;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE,
+        GetForegroundWindow, IsIconic, IsWindow, SetForegroundWindow, ShowWindowAsync, SW_RESTORE,
     };
 
     let hwnd = WinHWND(hwnd as *mut std::ffi::c_void);
     unsafe {
-        if GetForegroundWindow() == hwnd {
-            return false;
+        if !IsWindow(hwnd).as_bool() {
+            return Err(anyhow!("Target window closed"));
         }
-        // Only restore if the window is minimized. Calling SW_RESTORE on a
-        // maximized window (e.g. VS Code) would un-maximize it.
+        if GetForegroundWindow() == hwnd {
+            return Ok(false);
+        }
         if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
         }
         let _ = SetForegroundWindow(hwnd);
     }
-    true
+    Ok(true)
+}
+
+#[cfg(windows)]
+fn is_foreground(hwnd: u64) -> bool {
+    use windows::Win32::Foundation::HWND as WinHWND;
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsWindow};
+    let h = WinHWND(hwnd as *mut std::ffi::c_void);
+    unsafe { IsWindow(h).as_bool() && GetForegroundWindow() == h }
 }
 
 #[cfg(windows)]
@@ -48,61 +176,89 @@ fn release_modifiers() {
         KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VIRTUAL_KEY,
     };
 
-    // Only release modifier keys that are actually held down right now.
-    // Sending blanket key-ups for ALL modifiers (the old approach) would
-    // cancel the user's real Ctrl/Alt/Shift presses system-wide.
     let modifier_vks: [u16; 8] = [0xA4, 0xA5, 0xA2, 0xA3, 0xA0, 0xA1, 0x5B, 0x5C];
 
-    let key_ups: Vec<INPUT> = modifier_vks.iter().filter(|&&vk| unsafe {
-        (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0
-    }).map(|&vk| INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: VIRTUAL_KEY(vk),
-                wScan: 0,
-                dwFlags: KEYBD_EVENT_FLAGS(KEYEVENTF_KEYUP.0),
-                time: 0,
-                dwExtraInfo: 0,
+    let key_ups: Vec<INPUT> = modifier_vks
+        .iter()
+        .filter(|&&vk| unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 })
+        .map(|&vk| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(vk),
+                    wScan: 0,
+                    dwFlags: KEYBD_EVENT_FLAGS(KEYEVENTF_KEYUP.0),
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
             },
-        },
-    }).collect();
+        })
+        .collect();
 
     if !key_ups.is_empty() {
         unsafe {
             let _ = SendInput(&key_ups, std::mem::size_of::<INPUT>() as i32);
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(30));
     }
 }
 
 #[cfg(windows)]
-fn type_text(text: &str) {
-    use arboard::Clipboard;
+fn type_text(text: &str, target_hwnd: u64) -> Result<PasteOutcome> {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
-        KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VIRTUAL_KEY,
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+        KEYEVENTF_KEYUP, VIRTUAL_KEY,
     };
+
+    if target_hwnd == 0 {
+        write_clipboard_owned(text, false)?;
+        return Ok(PasteOutcome::CopiedToClipboard(
+            "No target window captured".into(),
+        ));
+    }
+
+    match focus_window(target_hwnd) {
+        Ok(true) => std::thread::sleep(Duration::from_millis(100)),
+        Ok(false) => {}
+        Err(reason) => {
+            write_clipboard_owned(text, false)?;
+            return Ok(PasteOutcome::CopiedToClipboard(reason.to_string()));
+        }
+    }
 
     release_modifiers();
 
-    // Save current clipboard, set our text, Ctrl+V, then restore.
-    // This is far more reliable than character-by-character SendInput,
-    // which drops/reorders characters when the target app is busy.
-    let old_clipboard = Clipboard::new().ok().and_then(|mut cb| cb.get_text().ok());
+    // Verify target window is foreground before touching clipboard / sending Ctrl+V
+    if !is_foreground(target_hwnd) {
+        write_clipboard_owned(text, false)?;
+        return Ok(PasteOutcome::CopiedToClipboard(
+            "Target window not active".into(),
+        ));
+    }
 
-    let Ok(mut cb) = Clipboard::new() else { return };
-    if cb.set_text(text).is_err() { return; }
-    drop(cb);
+    let (my_gen, expected_seq) = write_clipboard_owned(text, true)?;
 
-    std::thread::sleep(std::time::Duration::from_millis(30));
+    // Brief settle for target window clipboard observers
+    std::thread::sleep(Duration::from_millis(15));
 
-    // Simulate Ctrl+V via SendInput
+    // Verify clipboard ownership FIRST so a simultaneous clipboard overwrite + focus
+    // change never falsely reports `CopiedToClipboard` or pastes unrelated contents.
+    if clipboard_change_count() != expected_seq {
+        return Err(anyhow!(
+            "Clipboard changed externally during paste; aborted Ctrl+V"
+        ));
+    }
+    if !is_foreground(target_hwnd) {
+        keep_current_clipboard();
+        return Ok(PasteOutcome::CopiedToClipboard(
+            "Window focus changed before paste".into(),
+        ));
+    }
+
     let vk_control = VIRTUAL_KEY(0xA2); // VK_LCONTROL
-    let vk_v = VIRTUAL_KEY(0x56);       // VK_V
+    let vk_v = VIRTUAL_KEY(0x56); // VK_V
 
     let inputs = [
-        // Ctrl down
         INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
@@ -115,7 +271,6 @@ fn type_text(text: &str) {
                 },
             },
         },
-        // V down
         INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
@@ -128,7 +283,6 @@ fn type_text(text: &str) {
                 },
             },
         },
-        // V up
         INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
@@ -141,7 +295,6 @@ fn type_text(text: &str) {
                 },
             },
         },
-        // Ctrl up
         INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
@@ -156,88 +309,145 @@ fn type_text(text: &str) {
         },
     ];
 
-    unsafe {
-        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+    if sent != inputs.len() as u32 {
+        keep_current_clipboard();
+        return Ok(PasteOutcome::CopiedToClipboard(format!(
+            "SendInput injected {sent}/{} events (target window may be elevated)",
+            inputs.len()
+        )));
     }
 
-    // Wait for the target app to process the paste
-    std::thread::sleep(std::time::Duration::from_millis(200));
-
-    // Restore original clipboard contents
-    if let Some(old_text) = old_clipboard {
-        if let Ok(mut cb) = Clipboard::new() {
-            let _ = cb.set_text(&old_text);
-        }
-    }
+    schedule_clipboard_restore(my_gen, expected_seq);
+    Ok(PasteOutcome::Pasted)
 }
 
 // ── macOS implementation ─────────────────────────────────────────────────────
 
 #[cfg(target_os = "macos")]
-fn focus_window(pid: u64) -> bool {
+fn clipboard_change_count() -> u64 {
     use objc::{class, msg_send, sel, sel_impl};
+    unsafe {
+        let pb: *mut objc::runtime::Object = msg_send![class!(NSPasteboard), generalPasteboard];
+        if pb.is_null() {
+            return 0;
+        }
+        let count: isize = msg_send![pb, changeCount];
+        count as u64
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn frontmost_pid() -> u64 {
+    use objc::{class, msg_send, sel, sel_impl};
+    unsafe {
+        let workspace: *mut objc::runtime::Object = msg_send![class!(NSWorkspace), sharedWorkspace];
+        let app: *mut objc::runtime::Object = msg_send![workspace, frontmostApplication];
+        if app.is_null() {
+            return 0;
+        }
+        let pid: i32 = msg_send![app, processIdentifier];
+        pid as u64
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn focus_window(pid: u64) -> Result<bool> {
+    use objc::{class, msg_send, sel, sel_impl};
+    if frontmost_pid() == pid {
+        return Ok(false);
+    }
     unsafe {
         let cls = class!(NSRunningApplication);
         let app: *mut objc::runtime::Object =
             msg_send![cls, runningApplicationWithProcessIdentifier: pid as i32];
-        if !app.is_null() {
-            // NSApplicationActivateIgnoringOtherApps = 1 << 1
-            let _: bool = msg_send![app, activateWithOptions: 0x2u64];
+        if app.is_null() {
+            return Err(anyhow!("Target application closed"));
+        }
+        let activated: bool = msg_send![app, activateWithOptions: 0x2u64];
+        if !activated {
+            return Err(anyhow!("Could not activate target application"));
         }
     }
-    true
+    Ok(true)
 }
 
 #[cfg(target_os = "macos")]
-fn type_text(text: &str) {
-    use arboard::Clipboard;
+fn type_text(text: &str, target_pid: u64) -> Result<PasteOutcome> {
     use core_graphics::event::{CGEvent, CGEventFlags, CGKeyCode};
     use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 
-    // Save current clipboard contents
-    let old_clipboard = Clipboard::new().ok().and_then(|mut cb| cb.get_text().ok());
-
-    // Set clipboard to new text
-    if let Ok(mut cb) = Clipboard::new() {
-        if cb.set_text(text).is_err() {
-            return;
-        }
-    } else {
-        return;
+    if target_pid == 0 {
+        write_clipboard_owned(text, false)?;
+        return Ok(PasteOutcome::CopiedToClipboard(
+            "No target application captured".into(),
+        ));
     }
 
-    // Small delay for clipboard to settle
-    std::thread::sleep(std::time::Duration::from_millis(20));
+    if !crate::hotkey::check_accessibility() {
+        write_clipboard_owned(text, false)?;
+        return Ok(PasteOutcome::CopiedToClipboard(
+            "Accessibility permission required".into(),
+        ));
+    }
 
-    // Simulate Cmd+V
-    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState).unwrap();
+    match focus_window(target_pid) {
+        Ok(true) => std::thread::sleep(Duration::from_millis(100)),
+        Ok(false) => {}
+        Err(reason) => {
+            write_clipboard_owned(text, false)?;
+            return Ok(PasteOutcome::CopiedToClipboard(reason.to_string()));
+        }
+    }
+    if frontmost_pid() != target_pid {
+        write_clipboard_owned(text, false)?;
+        return Ok(PasteOutcome::CopiedToClipboard(
+            "Target application not active".into(),
+        ));
+    }
+
+    // Build BOTH synthetic Cmd+V events BEFORE touching clipboard or posting either
+    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
+        .map_err(|_| anyhow!("Failed to create CGEventSource"))?;
     let v_keycode: CGKeyCode = 9; // 'v' key on macOS
+    let key_down = CGEvent::new_keyboard_event(source.clone(), v_keycode, true)
+        .map_err(|_| anyhow!("Failed to construct Cmd+V key-down event"))?;
+    let key_up = CGEvent::new_keyboard_event(source, v_keycode, false)
+        .map_err(|_| anyhow!("Failed to construct Cmd+V key-up event"))?;
+    key_down.set_flags(CGEventFlags::CGEventFlagCommand);
+    key_up.set_flags(CGEventFlags::CGEventFlagCommand);
 
-    if let Ok(key_down) = CGEvent::new_keyboard_event(source.clone(), v_keycode, true) {
-        key_down.set_flags(CGEventFlags::CGEventFlagCommand);
-        key_down.post(core_graphics::event::CGEventTapLocation::HID);
+    let (my_gen, expected_seq) = write_clipboard_owned(text, true)?;
+
+    std::thread::sleep(Duration::from_millis(15));
+
+    if clipboard_change_count() != expected_seq {
+        return Err(anyhow!(
+            "Clipboard changed externally during paste; aborted Cmd+V"
+        ));
     }
-    if let Ok(key_up) = CGEvent::new_keyboard_event(source, v_keycode, false) {
-        key_up.set_flags(CGEventFlags::CGEventFlagCommand);
-        key_up.post(core_graphics::event::CGEventTapLocation::HID);
+    if frontmost_pid() != target_pid {
+        keep_current_clipboard();
+        return Ok(PasteOutcome::CopiedToClipboard(
+            "Window focus changed before paste".into(),
+        ));
     }
 
-    // Wait for target app to read the clipboard. 200ms accounts for
-    // slower Electron apps and heavy systems.
-    std::thread::sleep(std::time::Duration::from_millis(200));
+    key_down.post(core_graphics::event::CGEventTapLocation::HID);
+    key_up.post(core_graphics::event::CGEventTapLocation::HID);
 
-    // Restore original clipboard
-    if let Some(old_text) = old_clipboard {
-        if let Ok(mut cb) = Clipboard::new() {
-            let _ = cb.set_text(&old_text);
-        }
-    }
+    schedule_clipboard_restore(my_gen, expected_seq);
+    Ok(PasteOutcome::Pasted)
 }
 
 // ── Fallback stubs (Linux, etc.) ─────────────────────────────────────────────
 
 #[cfg(not(any(windows, target_os = "macos")))]
-fn focus_window(_hwnd: u64) -> bool { false }
+fn clipboard_change_count() -> u64 {
+    0
+}
 
 #[cfg(not(any(windows, target_os = "macos")))]
-fn type_text(_text: &str) {}
+fn type_text(_text: &str, _target_hwnd: u64) -> Result<PasteOutcome> {
+    Ok(PasteOutcome::Pasted)
+}
