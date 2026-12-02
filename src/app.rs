@@ -374,9 +374,16 @@ impl PhonixApp {
                 .spawn(move || loop {
                     std::thread::sleep(std::time::Duration::from_millis(100));
 
-                    // Tray icon clicks (left-click to open)
+                    // Tray icon clicks (left-click release only — never steal focus on right-click menu!)
                     while let Ok(event) = tray_icon::TrayIconEvent::receiver().try_recv() {
-                        if matches!(event, tray_icon::TrayIconEvent::Click { .. }) {
+                        if matches!(
+                            event,
+                            tray_icon::TrayIconEvent::Click {
+                                button: tray_icon::MouseButton::Left,
+                                button_state: tray_icon::MouseButtonState::Up,
+                                ..
+                            }
+                        ) {
                             open_window();
                         }
                     }

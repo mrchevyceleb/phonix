@@ -1813,6 +1813,7 @@ fn build_tray() -> (Option<tray_icon::TrayIcon>, Option<TrayMenuIds>) {
         .with_tooltip("Phonix — voice dictation")
         .with_icon(make_tray_icon_rgb(100, 180, 255))
         .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false)
         .build()
         .ok()
     {
