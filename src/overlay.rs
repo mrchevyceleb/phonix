@@ -3,8 +3,8 @@
 /// Uses UpdateLayeredWindow with a 32-bit ARGB bitmap on Windows for crisp per-pixel alpha.
 #[cfg(windows)]
 mod win {
-    use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
+    use std::sync::{mpsc, Arc, Mutex};
 
     use windows::core::w;
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -14,6 +14,7 @@ mod win {
     const WIDTH: i32 = 220;
     const HEIGHT: i32 = 36;
     const CLASS_NAME: windows::core::PCWSTR = w!("PhonixRecOverlay");
+    const WM_PHONIX_UPDATE: u32 = WM_APP + 1;
 
     /// Overlay states (stored as AtomicU8)
     pub const STATE_HIDDEN: u8 = 0;
@@ -27,20 +28,50 @@ mod win {
         state: Arc<AtomicU8>,
         custom_label: Arc<Mutex<Option<String>>>,
         revision: Arc<AtomicU64>,
+        hwnd_raw: Arc<AtomicUsize>,
     }
 
     unsafe impl Send for Overlay {}
     unsafe impl Sync for Overlay {}
+
+    unsafe fn sync_overlay(
+        hwnd: HWND,
+        state: &AtomicU8,
+        custom_label: &Mutex<Option<String>>,
+        revision: &AtomicU64,
+        prev_rev: &mut u64,
+    ) {
+        let cur_rev = revision.load(Ordering::Acquire);
+        let cur = state.load(Ordering::Acquire);
+        let visible = cur != STATE_HIDDEN;
+        let is_visible = IsWindowVisible(hwnd).as_bool();
+
+        if cur_rev != *prev_rev || (visible != is_visible) {
+            if visible {
+                let label = custom_label.lock().ok().and_then(|g| g.clone());
+                paint_layered(hwnd, cur, label.as_deref());
+                if !is_visible {
+                    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                }
+            } else if is_visible {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+            *prev_rev = cur_rev;
+        }
+    }
 
     impl Overlay {
         pub fn new() -> Option<Self> {
             let state = Arc::new(AtomicU8::new(STATE_HIDDEN));
             let custom_label: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
             let revision = Arc::new(AtomicU64::new(0));
+            let hwnd_raw = Arc::new(AtomicUsize::new(0));
 
             let state2 = Arc::clone(&state);
             let label2 = Arc::clone(&custom_label);
             let rev2 = Arc::clone(&revision);
+            let hwnd_raw2 = Arc::clone(&hwnd_raw);
+            let (ready_tx, ready_rx) = mpsc::sync_channel::<bool>(1);
 
             std::thread::Builder::new()
                 .name("phonix-overlay".into())
@@ -48,47 +79,53 @@ mod win {
                     register_class();
                     let hwnd = create_window();
                     if hwnd.0.is_null() {
+                        let _ = ready_tx.send(false);
                         return;
                     }
+                    hwnd_raw2.store(hwnd.0 as usize, Ordering::Release);
+                    let _ = ready_tx.send(true);
 
                     let mut prev_rev = u64::MAX;
+                    sync_overlay(hwnd, &state2, &label2, &rev2, &mut prev_rev);
 
+                    // Event-driven GetMessageW loop: 0% idle CPU, <1ms wakeup via PostMessageW.
+                    let mut msg = MSG::default();
                     loop {
-                        let cur_rev = rev2.load(Ordering::Acquire);
-                        let cur = state2.load(Ordering::Acquire);
-                        let visible = cur != STATE_HIDDEN;
-                        let is_visible = IsWindowVisible(hwnd).as_bool();
-
-                        if cur_rev != prev_rev || (visible != is_visible) {
-                            if visible {
-                                let label = label2.lock().ok().and_then(|g| g.clone());
-                                paint_layered(hwnd, cur, label.as_deref());
-                                if !is_visible {
-                                    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                                }
-                            } else if is_visible {
-                                let _ = ShowWindow(hwnd, SW_HIDE);
-                            }
-                            prev_rev = cur_rev;
+                        let res = GetMessageW(&mut msg, HWND(std::ptr::null_mut()), 0, 0);
+                        if res.0 <= 0 {
+                            break;
                         }
-
-                        // Pump messages for this window
-                        let mut msg = MSG::default();
-                        while PeekMessageW(&mut msg, hwnd, 0, 0, PM_REMOVE).as_bool() {
+                        if msg.message == WM_PHONIX_UPDATE {
+                            sync_overlay(hwnd, &state2, &label2, &rev2, &mut prev_rev);
+                        } else {
                             let _ = TranslateMessage(&msg);
                             DispatchMessageW(&msg);
+                            sync_overlay(hwnd, &state2, &label2, &rev2, &mut prev_rev);
                         }
-
-                        std::thread::sleep(std::time::Duration::from_millis(25));
                     }
                 })
                 .ok()?;
+
+            if !ready_rx.recv().unwrap_or(false) {
+                return None;
+            }
 
             Some(Self {
                 state,
                 custom_label,
                 revision,
+                hwnd_raw,
             })
+        }
+
+        fn notify_window(&self) {
+            let raw = self.hwnd_raw.load(Ordering::Acquire);
+            if raw != 0 {
+                let hwnd = HWND(raw as *mut std::ffi::c_void);
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_PHONIX_UPDATE, WPARAM(0), LPARAM(0));
+                }
+            }
         }
 
         pub fn set_state(&self, s: u8) {
@@ -97,6 +134,7 @@ mod win {
             }
             self.state.store(s, Ordering::Release);
             self.revision.fetch_add(1, Ordering::Release);
+            self.notify_window();
         }
 
         pub fn set_error(&self, msg: &str) {
@@ -105,6 +143,7 @@ mod win {
             }
             self.state.store(STATE_ERROR, Ordering::Release);
             self.revision.fetch_add(1, Ordering::Release);
+            self.notify_window();
         }
     }
 

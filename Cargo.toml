@@ -1,6 +1,6 @@
 [package]
 name = "phonix"
-version = "1.5.4"
+version = "1.5.5"
 edition = "2021"
 description = "Local voice dictation — hold a key, speak, text appears anywhere"
 license = "MIT"
@@ -20,8 +20,8 @@ tray-icon = "0.14"
 cpal = "0.15"
 hound = "3.5"
 
-# HTTP (Whisper API + LM Studio)
-reqwest = { version = "0.12", features = ["json", "multipart"] }
+# HTTP (Whisper API + Cleanup LLM) — rustls (OS native roots + webpki fallback) + system-proxy avoids Windows SChannel OCSP/CRL hangs while keeping corporate CAs & proxies working
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls-native-roots", "rustls-tls-webpki-roots", "http2", "charset", "system-proxy"] }
 tokio = { version = "1", features = ["full"] }
 
 # Data

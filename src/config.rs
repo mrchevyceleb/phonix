@@ -135,7 +135,7 @@ impl CleanupProvider {
 
     pub fn model(&self) -> &str {
         match self {
-            Self::Groq => "openai/gpt-oss-20b",
+            Self::Groq => "openai/gpt-oss-120b",
             Self::OpenAI => "gpt-4o-mini",
             Self::Local => "local-model",
         }

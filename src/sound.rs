@@ -1,6 +1,34 @@
 use crate::config::SoundPreset;
+use crossbeam_channel::{bounded, Receiver, Sender};
+use std::sync::OnceLock;
 
 const RATE: u32 = 44100;
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum CueKind {
+    Start,
+    Stop,
+    Error,
+}
+
+const PRESETS_ORDER: [SoundPreset; 5] = [
+    SoundPreset::Ping,
+    SoundPreset::Click,
+    SoundPreset::Chime,
+    SoundPreset::Chirp,
+    SoundPreset::Blip,
+];
+
+fn preset_index(preset: &SoundPreset) -> Option<usize> {
+    match preset {
+        SoundPreset::Off => None,
+        SoundPreset::Ping => Some(0),
+        SoundPreset::Click => Some(1),
+        SoundPreset::Chime => Some(2),
+        SoundPreset::Chirp => Some(3),
+        SoundPreset::Blip => Some(4),
+    }
+}
 
 /// Generate PCM samples for a sine tone with fade envelope.
 fn tone_samples(freq: f32, duration_ms: u32, volume: f32) -> Vec<i16> {
@@ -142,97 +170,176 @@ fn stop_pcm(preset: &SoundPreset) -> Vec<i16> {
     pcm
 }
 
-/// Play record-start sound (non-blocking).
-pub fn play_start_with_preset(preset: &SoundPreset) {
-    if *preset == SoundPreset::Off {
-        return;
-    }
-    #[cfg(any(windows, target_os = "macos"))]
-    {
-        let pcm = start_pcm(preset);
-        if !pcm.is_empty() {
-            play_wav_async(wrap_wav(&pcm));
-        }
+/// Build error-cue PCM (shared across all non-Off presets).
+fn error_pcm() -> Vec<i16> {
+    let mut pcm = silence_samples(15);
+    pcm.extend_from_slice(&tone_samples(330.0, 55, 0.25));
+    pcm.extend_from_slice(&silence_samples(25));
+    pcm.extend_from_slice(&tone_samples(247.0, 75, 0.25));
+    pcm
+}
+
+/// Lazily generate and cache static WAV bytes per `(SoundPreset, CueKind)`.
+fn cached_wav(preset: &SoundPreset, kind: CueKind) -> &'static [u8] {
+    static START_WAVS: [OnceLock<Vec<u8>>; 5] = [
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+    ];
+    static STOP_WAVS: [OnceLock<Vec<u8>>; 5] = [
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+    ];
+    static ERROR_WAVS: [OnceLock<Vec<u8>>; 5] = [
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+    ];
+
+    let Some(idx) = preset_index(preset) else {
+        return &[];
+    };
+    let canonical = &PRESETS_ORDER[idx];
+    match kind {
+        CueKind::Start => START_WAVS[idx].get_or_init(|| wrap_wav(&start_pcm(canonical))),
+        CueKind::Stop => STOP_WAVS[idx].get_or_init(|| wrap_wav(&stop_pcm(canonical))),
+        CueKind::Error => ERROR_WAVS[idx].get_or_init(|| wrap_wav(&error_pcm())),
     }
 }
 
-/// Play record-stop sound (non-blocking).
-pub fn play_stop_with_preset(preset: &SoundPreset) {
-    if *preset == SoundPreset::Off {
-        return;
-    }
-    #[cfg(any(windows, target_os = "macos"))]
-    {
-        let pcm = stop_pcm(preset);
-        if !pcm.is_empty() {
-            play_wav_async(wrap_wav(&pcm));
-        }
-    }
+#[cfg(any(windows, target_os = "macos"))]
+struct SoundQueue {
+    tx: Sender<&'static [u8]>,
+    rx: Receiver<&'static [u8]>,
 }
 
-/// Play a preview of the start sound (for Settings UI).
-pub fn play_preview(preset: &SoundPreset) {
-    if *preset == SoundPreset::Off {
-        return;
-    }
-    #[cfg(any(windows, target_os = "macos"))]
-    {
-        let pcm = start_pcm(preset);
-        if !pcm.is_empty() {
-            play_wav_async(wrap_wav(&pcm));
-        }
-    }
-}
-
-/// Play a subtle two-tone descending error cue when a dictation fails or mic is silent.
-pub fn play_error_with_preset(preset: &SoundPreset) {
-    if *preset == SoundPreset::Off {
-        return;
-    }
-    #[cfg(any(windows, target_os = "macos"))]
-    {
-        let mut pcm = silence_samples(15);
-        pcm.extend_from_slice(&tone_samples(330.0, 55, 0.25));
-        pcm.extend_from_slice(&silence_samples(25));
-        pcm.extend_from_slice(&tone_samples(247.0, 75, 0.25));
-        play_wav_async(wrap_wav(&pcm));
-    }
+#[cfg(any(windows, target_os = "macos"))]
+fn sound_queue() -> &'static SoundQueue {
+    static QUEUE: OnceLock<SoundQueue> = OnceLock::new();
+    QUEUE.get_or_init(|| {
+        let (tx, rx) = bounded::<&'static [u8]>(4);
+        let worker_rx = rx.clone();
+        let _ = std::thread::Builder::new()
+            .name("phonix-sound".into())
+            .spawn(move || sound_worker_loop(worker_rx));
+        SoundQueue { tx, rx }
+    })
 }
 
 #[cfg(windows)]
-fn play_wav_async(wav: Vec<u8>) {
-    std::thread::spawn(move || {
-        use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY};
+fn sound_worker_loop(rx: Receiver<&'static [u8]>) {
+    use windows::Win32::Media::Audio::{PlaySoundW, SND_MEMORY, SND_SYNC};
+    while let Ok(wav) = rx.recv() {
+        if wav.is_empty() {
+            continue;
+        }
         unsafe {
             let _ = PlaySoundW(
                 windows::core::PCWSTR(wav.as_ptr() as *const u16),
                 None,
-                SND_MEMORY | SND_ASYNC,
+                SND_MEMORY | SND_SYNC,
             );
         }
-        // Keep the buffer alive while playback completes
-        std::thread::sleep(std::time::Duration::from_millis(400));
-    });
+    }
 }
 
 #[cfg(target_os = "macos")]
-fn play_wav_async(wav: Vec<u8>) {
-    std::thread::spawn(move || {
-        use std::io::Cursor;
-        use rodio::{Decoder, OutputStream, Sink};
+fn sound_worker_loop(rx: Receiver<&'static [u8]>) {
+    use rodio::{Decoder, OutputStream, Sink};
+    use std::io::Cursor;
 
+    while let Ok(wav) = rx.recv() {
+        if wav.is_empty() {
+            continue;
+        }
         let Ok((_stream, stream_handle)) = OutputStream::try_default() else {
-            return;
+            continue;
         };
         let Ok(sink) = Sink::try_new(&stream_handle) else {
-            return;
+            continue;
         };
         let cursor = Cursor::new(wav);
         let Ok(source) = Decoder::new(cursor) else {
-            return;
+            continue;
         };
         sink.append(source);
-        // Keep thread alive while sound plays
-        std::thread::sleep(std::time::Duration::from_millis(400));
-    });
+        sink.sleep_until_end();
+    }
+}
+
+fn play_cue(preset: &SoundPreset, kind: CueKind) {
+    if *preset == SoundPreset::Off {
+        return;
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        let wav = cached_wav(preset, kind);
+        if wav.is_empty() {
+            return;
+        }
+        let q = sound_queue();
+        if q.tx.try_send(wav).is_err() {
+            // Drain stale pending cues so rapid presses never queue lag.
+            while q.rx.try_recv().is_ok() {}
+            let _ = q.tx.try_send(wav);
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = cached_wav(preset, kind);
+    }
+}
+
+/// Play record-start sound (non-blocking).
+pub fn play_start_with_preset(preset: &SoundPreset) {
+    play_cue(preset, CueKind::Start);
+}
+
+/// Play record-stop sound (non-blocking).
+pub fn play_stop_with_preset(preset: &SoundPreset) {
+    play_cue(preset, CueKind::Stop);
+}
+
+/// Play a preview of the start sound (for Settings UI).
+pub fn play_preview(preset: &SoundPreset) {
+    play_cue(preset, CueKind::Start);
+}
+
+/// Play a subtle two-tone descending error cue when a dictation fails or mic is silent.
+pub fn play_error_with_preset(preset: &SoundPreset) {
+    play_cue(preset, CueKind::Error);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cached_wav_static_and_valid_header() {
+        assert!(cached_wav(&SoundPreset::Off, CueKind::Start).is_empty());
+
+        for preset in [
+            SoundPreset::Ping,
+            SoundPreset::Click,
+            SoundPreset::Chime,
+            SoundPreset::Chirp,
+            SoundPreset::Blip,
+        ] {
+            for kind in [CueKind::Start, CueKind::Stop, CueKind::Error] {
+                let first = cached_wav(&preset, kind);
+                let second = cached_wav(&preset, kind);
+                assert!(first.len() > 44);
+                assert_eq!(&first[0..4], b"RIFF");
+                assert_eq!(&first[8..12], b"WAVE");
+                assert_eq!(first.as_ptr(), second.as_ptr());
+            }
+        }
+    }
 }

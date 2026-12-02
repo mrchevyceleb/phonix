@@ -134,6 +134,7 @@ impl WhisperServer {
             .spawn()
             .map_err(|e| format!("Failed to spawn whisper server: {e}"))?;
 
+        crate::sys_priority::boost_child_pid(child.id());
         self.child = Some(child);
         self.log_path = Some(log_path);
         Ok(())

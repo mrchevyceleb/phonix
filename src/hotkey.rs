@@ -143,7 +143,7 @@ pub fn format_hotkey_display(record_key: &str) -> String {
         .join(" + ")
 }
 
-/// Spawn a background thread that polls `GetAsyncKeyState` every 20ms.
+/// Spawn a background thread that polls `GetAsyncKeyState` every 8ms.
 /// On key-down, captures the foreground window so paste can restore focus.
 ///
 /// `paste_guard` is set by the pipeline thread during (and briefly after)
@@ -160,6 +160,9 @@ pub fn start_polling(
     std::thread::Builder::new()
         .name("phonix-hotkey".into())
         .spawn(move || {
+            crate::sys_priority::boost_current_thread();
+            const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(8);
+
             let vks: Vec<i32> = key_name
                 .split('+')
                 .map(|k| vk_for_name(k.trim()))
@@ -179,12 +182,16 @@ pub fn start_polling(
                     if !pressed {
                         poller_recording = false;
                         held = false;
-                        let _ = tx.try_send(HotkeyEvent::RecordStop);
+                        // Deliver RecordStop reliably (blocking send) so key-release
+                        // events can never be dropped under load.
+                        if tx.send(HotkeyEvent::RecordStop).is_err() {
+                            break;
+                        }
                         cooldown_until = Some(
                             std::time::Instant::now() + std::time::Duration::from_millis(120),
                         );
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(15));
+                    std::thread::sleep(POLL_INTERVAL);
                     continue;
                 }
 
@@ -193,7 +200,7 @@ pub fn start_polling(
                 // begins recording immediately once paste_guard clears.
                 if paste_guard.load(Ordering::Acquire) {
                     held = false;
-                    std::thread::sleep(std::time::Duration::from_millis(15));
+                    std::thread::sleep(POLL_INTERVAL);
                     continue;
                 }
 
@@ -201,7 +208,7 @@ pub fn start_polling(
                 // so a genuine re-press held past 120ms is never silently swallowed.
                 if let Some(deadline) = cooldown_until {
                     if std::time::Instant::now() < deadline {
-                        std::thread::sleep(std::time::Duration::from_millis(15));
+                        std::thread::sleep(POLL_INTERVAL);
                         continue;
                     }
                     cooldown_until = None;
@@ -212,17 +219,22 @@ pub fn start_polling(
                         held = true;
                         let _ = tx.try_send(HotkeyEvent::ServerNotReady);
                     } else {
-                        held = true;
-                        poller_recording = true;
                         let hwnd = get_foreground_window();
-                        let _ = tx.try_send(HotkeyEvent::RecordStart { target_hwnd: hwnd });
+                        match tx.try_send(HotkeyEvent::RecordStart { target_hwnd: hwnd }) {
+                            Ok(()) => {
+                                held = true;
+                                poller_recording = true;
+                            }
+                            Err(crossbeam_channel::TrySendError::Disconnected(_)) => break,
+                            Err(crossbeam_channel::TrySendError::Full(_)) => {}
+                        }
                     }
                 } else if !pressed && held {
                     // Release after ServerNotReady press
                     held = false;
                 }
 
-                std::thread::sleep(std::time::Duration::from_millis(15));
+                std::thread::sleep(POLL_INTERVAL);
             }
         })
         .expect("failed to spawn hotkey thread");
@@ -301,9 +313,11 @@ pub fn prompt_accessibility() {
 }
 
 #[cfg(not(target_os = "macos"))]
+#[allow(dead_code)]
 pub fn check_accessibility() -> bool { true }
 
 #[cfg(not(target_os = "macos"))]
+#[allow(dead_code)]
 pub fn prompt_accessibility() {}
 
 /// Platform-filtered supported keys. Hides ScrollLock on macOS.

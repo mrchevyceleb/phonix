@@ -11,19 +11,20 @@ mod paste;
 mod server;
 mod sound;
 mod store;
+mod sys_priority;
 mod update;
 mod whisper;
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use app::{AppEvent, PhonixApp, PipelineCmd, SharedFlags};
 use audio::AudioRecorder;
 use config::Config;
-use crossbeam_channel::bounded;
-use store::{Entry, Store};
+use crossbeam_channel::{bounded, select, tick, Receiver, Sender};
+use store::{Entry, Store, StoreWriter};
 use tokio::runtime::Runtime;
 
 const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
@@ -55,17 +56,168 @@ fn rotate_debug_log_if_large() {
     }
 }
 
-/// Debug logger that writes to %APPDATA%/phonix/Phonix/config/debug.log.
-/// GUI apps have no stderr, so this is the only way to see what's happening.
+/// Non-blocking bounded async logger writing to `%APPDATA%/phonix/Phonix/config/debug.log`.
+/// Keeps a single open file handle on a dedicated low-priority thread with runtime
+/// size rotation so hot pipeline / Tokio threads NEVER block on disk I/O or AV scans
+/// and concurrent log lines never interleave.
+fn log_sender() -> &'static Sender<String> {
+    static LOG_TX: OnceLock<Sender<String>> = OnceLock::new();
+    LOG_TX.get_or_init(|| {
+        let (tx, rx): (Sender<String>, Receiver<String>) = bounded(512);
+        let _ = std::thread::Builder::new()
+            .name("phonix-logger".into())
+            .spawn(move || {
+                use std::io::Write;
+                let Some(path) = debug_log_path() else {
+                    for _ in rx {}
+                    return;
+                };
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let open_log = |p: &std::path::Path| -> (Option<std::fs::File>, u64) {
+                    let existing_len = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+                    let f = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(p)
+                        .ok();
+                    (f, existing_len)
+                };
+                let (mut file_opt, mut written_bytes) = open_log(&path);
+
+                for line in rx {
+                    if written_bytes > MAX_LOG_BYTES {
+                        drop(file_opt.take());
+                        let backup = path.with_extension("log.old");
+                        let _ = std::fs::remove_file(&backup);
+                        let _ = std::fs::rename(&path, &backup);
+                        let (f, len) = open_log(&path);
+                        file_opt = f;
+                        written_bytes = len;
+                    }
+                    if file_opt.is_none() {
+                        let (f, len) = open_log(&path);
+                        file_opt = f;
+                        written_bytes = len;
+                    }
+                    if let Some(ref mut f) = file_opt {
+                        let bytes = line.as_bytes();
+                        if f.write_all(bytes).is_ok() && f.write_all(b"\n").is_ok() {
+                            written_bytes = written_bytes.saturating_add(bytes.len() as u64 + 1);
+                            let _ = f.flush();
+                        } else {
+                            file_opt = None;
+                        }
+                    }
+                }
+            });
+        tx
+    })
+}
+
 fn dbg_log(msg: &str) {
-    use std::io::Write;
-    if let Some(path) = debug_log_path() {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+    let now = chrono::Local::now().format("%H:%M:%S%.3f");
+    let _ = log_sender().try_send(format!("[{now}] {msg}"));
+}
+
+/// RAII guard tracking an in-flight recording/transcription that depends on the
+/// managed local Whisper server. Admission and deferred stop decisions are
+/// serialized under `LocalServerState` (acquired under `shared_config.read()`)
+/// so Settings switching away/back can never race with teardown or admit a job
+/// onto a stopped server.
+struct LocalJobGuard {
+    state: Arc<Mutex<app::LocalServerState>>,
+    server: Option<Arc<Mutex<server::WhisperServer>>>,
+}
+
+impl LocalJobGuard {
+    fn acquire(
+        cfg: &Config,
+        state: &Arc<Mutex<app::LocalServerState>>,
+        server: &Option<Arc<Mutex<server::WhisperServer>>>,
+    ) -> Option<Self> {
+        let managed_local = cfg.whisper_provider == config::WhisperProvider::Local
+            && cfg.whisper_url_override.trim().is_empty();
+        if !managed_local || server.is_none() {
+            return None;
         }
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-            let now = chrono::Local::now().format("%H:%M:%S%.3f");
-            let _ = writeln!(f, "[{now}] {msg}");
+        let mut st = state.lock().unwrap();
+        if st.stopped {
+            return None;
+        }
+        st.active_jobs += 1;
+        Some(Self {
+            state: Arc::clone(state),
+            server: server.clone(),
+        })
+    }
+}
+
+impl Drop for LocalJobGuard {
+    fn drop(&mut self) {
+        let should_stop = {
+            let mut st = self.state.lock().unwrap();
+            st.active_jobs = st.active_jobs.saturating_sub(1);
+            if st.active_jobs == 0 && st.stop_when_idle && !st.stopped {
+                st.stop_when_idle = false;
+                st.stopped = true;
+                true
+            } else {
+                false
+            }
+        };
+        if should_stop {
+            if let Some(ref srv) = self.server {
+                if let Ok(mut s) = srv.lock() {
+                    s.stop();
+                }
+            }
+            dbg_log("stopped managed local Whisper server after final in-flight local job");
+        }
+    }
+}
+
+/// RAII guard tracking an in-flight transcription task that may still submit a
+/// history snapshot to `StoreWriter`. Quit paths wait for this counter to hit 0
+/// before calling `StoreWriter::flush()` so finished transcripts are never lost.
+struct HistoryJobGuard {
+    active: Arc<AtomicUsize>,
+    released: bool,
+}
+
+impl HistoryJobGuard {
+    fn try_acquire(
+        shutting_down: &AtomicBool,
+        active: &Arc<AtomicUsize>,
+    ) -> Option<Self> {
+        if shutting_down.load(Ordering::Acquire) {
+            return None;
+        }
+        active.fetch_add(1, Ordering::AcqRel);
+        if shutting_down.load(Ordering::Acquire) {
+            active.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(Self {
+            active: Arc::clone(active),
+            released: false,
+        })
+    }
+
+    fn release(mut self) {
+        if !self.released {
+            self.released = true;
+            self.active.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+impl Drop for HistoryJobGuard {
+    fn drop(&mut self) {
+        if !self.released {
+            self.released = true;
+            self.active.fetch_sub(1, Ordering::AcqRel);
         }
     }
 }
@@ -548,12 +700,15 @@ fn main() -> eframe::Result<()> {
     let activate_event_handle = 0usize;
 
     rotate_debug_log_if_large();
+    let prio_diag = sys_priority::apply_process_priority();
 
     let config = Config::load();
+    let shared_config = Arc::new(RwLock::new(config.clone()));
     dbg_log(&format!(
-        "=== Phonix v{} starting (pid={}, whisper={:?}/{}, cleanup={}({:?}/{}), hotkey={}) ===",
+        "=== Phonix v{} starting (pid={}, {}, whisper={:?}/{}, cleanup={}({:?}/{}), hotkey={}) ===",
         env!("CARGO_PKG_VERSION"),
         std::process::id(),
+        prio_diag,
         config.whisper_provider,
         config.whisper_model(),
         config.cleanup_enabled,
@@ -563,6 +718,10 @@ fn main() -> eframe::Result<()> {
     ));
 
     let store = Arc::new(Mutex::new(Store::load()));
+    let store_writer = StoreWriter::new();
+    let local_server_state = Arc::new(Mutex::new(app::LocalServerState::default()));
+    let shutting_down = Arc::new(AtomicBool::new(false));
+    let active_history_jobs = Arc::new(AtomicUsize::new(0));
 
     let flags = Arc::new(Mutex::new(SharedFlags {
         long_dictate_active: false,
@@ -634,24 +793,49 @@ fn main() -> eframe::Result<()> {
         let server_ready = Arc::clone(&server_ready);
         let paste_guard = Arc::clone(&paste_guard);
         let store = Arc::clone(&store);
+        let store_writer = store_writer.clone();
+        let shared_config = Arc::clone(&shared_config);
+        let local_server_state = Arc::clone(&local_server_state);
+        let shutting_down = Arc::clone(&shutting_down);
+        let active_history_jobs = Arc::clone(&active_history_jobs);
+        let pipeline_whisper_server = _whisper_server.clone();
         let coord = coord.clone();
         std::thread::Builder::new()
             .name("phonix-pipeline".into())
             .spawn(move || {
-                let rt = Runtime::new().expect("tokio runtime");
-                let http_client = whisper::build_http_client();
+                sys_priority::boost_current_thread();
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(4)
+                    .enable_all()
+                    .on_thread_start(|| {
+                        sys_priority::boost_current_thread();
+                    })
+                    .build()
+                    .expect("tokio runtime");
+                let cloud_clients = whisper::CloudClients::new();
                 let mut recorder = AudioRecorder::new();
+                let (mic_swap_tx, mic_swap_rx) = bounded::<audio::ProbedStream>(2);
                 {
-                    let cfg = Config::load();
+                    let cfg = shared_config.read().unwrap().clone();
                     if !cfg.microphone.is_empty() {
                         recorder.set_device(&cfg.microphone);
                     }
+                    // Pre-warm cloud TLS connection right at startup so even the
+                    // very first dictation after launch avoids cold handshake lag.
+                    let pw_client = cloud_clients.primary.clone();
+                    rt.spawn(async move {
+                        whisper::prewarm_cloud(&pw_client, &cfg).await;
+                    });
                 }
                 let mut sample_rate = 44100u32;
                 let mut recording = false;
                 let mut target_hwnd: u64 = 0;
                 let mut pre_roll_len: usize = 0;
                 let mut long_dictate_at_start = false;
+                let mut cfg_at_start: Option<Config> = None;
+                let mut active_local_guard: Option<LocalJobGuard> = None;
+                let mut active_chunks: Option<whisper::ChunkSession> = None;
+                let mut last_health_check = Instant::now();
 
                 match recorder.open() {
                     Ok(sr) => {
@@ -677,10 +861,13 @@ fn main() -> eframe::Result<()> {
                                            my_gen: u64,
                                            my_seq: u64,
                                            recorded_at: chrono::DateTime<chrono::Local>,
+                                           cfg: Config,
+                                           local_job_guard: Option<LocalJobGuard>,
+                                           chunk_session: Option<whisper::ChunkSession>,
                                            event_tx: &crossbeam_channel::Sender<AppEvent>,
                                            flags: &Arc<Mutex<SharedFlags>>,
                                            overlay: &Arc<OnceLock<overlay::Overlay>>,
-                                           client: &reqwest::Client,
+                                           clients: &whisper::CloudClients,
                                            paste_guard: &Arc<AtomicBool>,
                                            coord: &PipelineCoord| {
                     let tx = event_tx.clone();
@@ -689,13 +876,21 @@ fn main() -> eframe::Result<()> {
                     let paste_guard = Arc::clone(paste_guard);
                     let coord = coord.clone();
                     let store = Arc::clone(&store);
+                    let store_writer = store_writer.clone();
                     let prl = pre_roll_len;
                     let hwnd = target_hwnd;
                     let for_ld = long_dictate;
-                    let cfg = Config::load();
-                    let client = client.clone();
+                    let clients = clients.clone();
+                    let Some(history_job_guard) =
+                        HistoryJobGuard::try_acquire(&shutting_down, &active_history_jobs)
+                    else {
+                        coord.complete_seq(my_seq);
+                        return;
+                    };
 
                     rt.spawn(async move {
+                        let _local_job_guard = local_job_guard;
+                        let has_local_guard = _local_job_guard.is_some();
                         let t_total = Instant::now();
                         let seq_guard = SeqGuard::new(coord.clone(), my_seq);
 
@@ -762,10 +957,11 @@ fn main() -> eframe::Result<()> {
                         }
 
                         // Guard: if user switched Whisper to managed Local in Settings
-                        // without restarting Phonix, don't post audio to an unstarted/unknown port 8080.
+                        // without restarting Phonix (or the managed server was already stopped),
+                        // don't post audio to an unstarted/stopped port 8080.
                         if cfg.whisper_provider == config::WhisperProvider::Local
                             && cfg.whisper_url_override.is_empty()
-                            && !started_managed_local
+                            && (!started_managed_local || !has_local_guard)
                         {
                             let msg = "Restart Phonix to start the local Whisper server.".to_string();
                             dbg_log(&format!("job#{my_seq} blocked: {msg}"));
@@ -804,28 +1000,37 @@ fn main() -> eframe::Result<()> {
                         let coord_retry = coord.clone();
                         let ov_retry = Arc::clone(&ov);
                         let tx_retry = tx.clone();
+                        let on_retry = move |reason: &str| {
+                            dbg_log(&format!(
+                                "job#{my_seq} whisper retry/hedge ({reason})"
+                            ));
+                            coord_retry.update_display(
+                                my_gen,
+                                &ov_retry,
+                                &tx_retry,
+                                Some(overlay::STATE_RETRYING),
+                                None,
+                                Some("Retrying\u{2026}".into()),
+                            );
+                        };
 
-                        let tr = match whisper::transcribe(
-                            samples,
-                            sample_rate,
-                            &cfg,
-                            &client,
-                            move |reason| {
-                                dbg_log(&format!(
-                                    "job#{my_seq} whisper attempt 1 failed ({reason}) — retrying on fresh socket"
-                                ));
-                                coord_retry.update_display(
-                                    my_gen,
-                                    &ov_retry,
-                                    &tx_retry,
-                                    Some(overlay::STATE_RETRYING),
-                                    None,
-                                    Some("Retrying\u{2026}".into()),
-                                );
-                            },
-                        )
-                        .await
-                        {
+                        let tr_res = match chunk_session {
+                            Some(cs) if cs.chunks_dispatched() > 0 => {
+                                cs.finalize(samples, on_retry).await
+                            }
+                            _ => {
+                                whisper::transcribe(
+                                    samples,
+                                    sample_rate,
+                                    &cfg,
+                                    &clients,
+                                    on_retry,
+                                )
+                                .await
+                            }
+                        };
+
+                        let tr = match tr_res {
                             Ok(r) => r,
                             Err(e) => {
                                 let err_str = e.to_string();
@@ -855,10 +1060,14 @@ fn main() -> eframe::Result<()> {
                         };
 
                         let raw = tr.text;
+                        let partial_warning = tr.partial_warning;
+                        if let Some(ref warn) = partial_warning {
+                            dbg_log(&format!("job#{my_seq} partial transcript warning: {warn}"));
+                        }
                         if raw.is_empty() {
                             dbg_log(&format!(
-                                "job#{my_seq} empty transcript (encode={}ms http={}ms bytes={} retried={})",
-                                tr.encode_ms, tr.http_ms, tr.payload_bytes, tr.retried
+                                "job#{my_seq} empty transcript (encode={}ms http={}ms bytes={} hedged={} chunks={} retried={})",
+                                tr.encode_ms, tr.http_ms, tr.payload_bytes, tr.hedged, tr.chunks_used, tr.retried
                             ));
                             seq_guard.finish();
                             coord.update_display(
@@ -890,7 +1099,7 @@ fn main() -> eframe::Result<()> {
                                 None,
                                 Some("Cleaning up\u{2026}".into()),
                             );
-                            let result = cleanup::cleanup(&raw, &cfg, &client).await;
+                            let result = cleanup::cleanup(&raw, &cfg, &clients).await;
                             if let Some(err) = result.error {
                                 dbg_log(&format!(
                                     "job#{my_seq} cleanup fallback ({}ms): {err}",
@@ -906,40 +1115,44 @@ fn main() -> eframe::Result<()> {
                         };
 
                         dbg_log(&format!(
-                            "job#{my_seq} raw={:?} cleaned={:?} (trimmed={:.1}s bytes={} encode={}ms whisper={}ms retried={} cleanup={}ms)",
+                            "job#{my_seq} raw={:?} cleaned={:?} (trimmed={:.1}s bytes={} encode={}ms whisper={}ms hedged={} chunks={} retried={} cleanup={}ms)",
                             &raw,
                             &text,
                             tr.trimmed_secs,
                             tr.payload_bytes,
                             tr.encode_ms,
                             tr.http_ms,
+                            tr.hedged,
+                            tr.chunks_used,
                             tr.retried,
                             cleanup_ms,
                         ));
 
-                        // Persist immediately with recording timestamp (BEFORE waiting on
-                        // paste/recording) so finished transcripts are never lost on quit
-                        // and History always stays sorted in exact recording order.
+                        // Update History in memory immediately (~microseconds, zero disk I/O)
+                        // and submit revision-ordered atomic persistence to the single
+                        // unified StoreWriter so paste NEVER waits on disk I/O and UI
+                        // deletes/clears can never race or resurrect older snapshots.
                         let history_saved = {
-                            let store_bg = Arc::clone(&store);
                             let entry = Entry::with_timestamp(text.clone(), raw, recorded_at);
-                            match tokio::task::spawn_blocking(move || match store_bg.lock() {
-                                Ok(mut s) => s.push(entry),
-                                Err(_) => Err(anyhow::anyhow!("History store lock poisoned")),
-                            })
-                            .await
-                            {
-                                Ok(Ok(())) => true,
-                                Ok(Err(e)) => {
-                                    dbg_log(&format!("job#{my_seq} history save error: {e}"));
-                                    false
-                                }
-                                Err(e) => {
-                                    dbg_log(&format!("job#{my_seq} history task join error: {e}"));
+                            match store.lock() {
+                                Ok(mut s) => match s.push_snapshot_with_rev(entry) {
+                                    Ok((rev, json)) => {
+                                        store_writer.submit(rev, json);
+                                        true
+                                    }
+                                    Err(e) => {
+                                        dbg_log(&format!("job#{my_seq} history serialize error: {e}"));
+                                        false
+                                    }
+                                },
+                                Err(_) => {
+                                    dbg_log(&format!("job#{my_seq} history store lock poisoned"));
                                     false
                                 }
                             }
                         };
+                        // History snapshot is now queued in StoreWriter; release producer guard.
+                        history_job_guard.release();
 
                         let do_paste = {
                             let f = flags.lock().unwrap();
@@ -1060,184 +1273,328 @@ fn main() -> eframe::Result<()> {
                                 None,
                                 None,
                             );
+                        } else if let Some(warn_msg) = partial_warning {
+                            coord.update_display(
+                                my_gen,
+                                &ov,
+                                &tx,
+                                None,
+                                Some("Partial — some audio missed"),
+                                Some(warn_msg),
+                            );
+                            tokio::time::sleep(Duration::from_millis(2500)).await;
+                            coord.update_display(
+                                my_gen,
+                                &ov,
+                                &tx,
+                                Some(overlay::STATE_HIDDEN),
+                                None,
+                                None,
+                            );
                         }
                     });
                 };
 
+                let drain_tick = tick(Duration::from_millis(100));
+
                 loop {
-                    while let Ok(ev) = hotkey_rx.try_recv() {
-                        match ev {
-                            hotkey::HotkeyEvent::ServerNotReady => {
-                                dbg_log("RecordStart blocked: local server still loading");
-                                let _ = coord.check_server_ready_or_show(
-                                    &server_ready,
-                                    &pipeline_overlay,
-                                    &event_tx,
-                                );
-                            }
-                            hotkey::HotkeyEvent::RecordStart { target_hwnd: hwnd } if !recording => {
-                                // Reserve recording priority BEFORE mic probing so no queued paste
-                                // can jump ahead and arm paste_guard during the probe.
-                                let reservation = coord.reserve_recording_start();
-                                match recorder.ensure_stream() {
-                                    Ok(Some((sr, reason))) => {
-                                        sample_rate = sr;
-                                        dbg_log(&format!(
-                                            "mic reopened ({reason}): '{}' @ {}Hz",
-                                            recorder.active_device_label(),
-                                            sr
-                                        ));
-                                    }
-                                    Ok(None) => {}
-                                    Err(e) => {
-                                        drop(reservation);
-                                        dbg_log(&format!("mic unavailable at RecordStart: {e}"));
-                                        sound::play_error_with_preset(&Config::load().sound_preset);
-                                        coord.show_idle_error(&pipeline_overlay, "Mic unavailable");
-                                        let _ = event_tx.try_send(AppEvent::Error(format!(
-                                            "Mic error: {e}"
-                                        )));
-                                        continue;
+                    // Event-driven wait: wakes immediately (<1ms) on hotkey or UI command,
+                    // or every 100ms to drain the lock-free audio ring / feed background chunking.
+                    select! {
+                        recv(hotkey_rx) -> msg => {
+                            if let Ok(first_ev) = msg {
+                                let mut pending = vec![first_ev];
+                                while let Ok(ev) = hotkey_rx.try_recv() {
+                                    pending.push(ev);
+                                }
+                                for ev in pending {
+                                    match ev {
+                                        hotkey::HotkeyEvent::ServerNotReady => {
+                                            dbg_log("RecordStart blocked: local server still loading");
+                                            let _ = coord.check_server_ready_or_show(
+                                                &server_ready,
+                                                &pipeline_overlay,
+                                                &event_tx,
+                                            );
+                                        }
+                                        hotkey::HotkeyEvent::RecordStart { target_hwnd: hwnd } if !recording => {
+                                            let reservation = coord.reserve_recording_start();
+                                            // Pin provider/config + local-server usage guard atomically
+                                            // under shared_config.read() so chunked & single-shot use the
+                                            // same provider and Settings can never tear down Local mid-job.
+                                            let (cfg_now, local_guard) = {
+                                                let g = shared_config.read().unwrap();
+                                                let cfg = g.clone();
+                                                let lg = LocalJobGuard::acquire(
+                                                    &cfg,
+                                                    &local_server_state,
+                                                    &pipeline_whisper_server,
+                                                );
+                                                (cfg, lg)
+                                            };
+                                            match recorder.ensure_stream_fast() {
+                                                Ok(Some((sr, reason))) => {
+                                                    sample_rate = sr;
+                                                    dbg_log(&format!(
+                                                        "mic reopened ({reason}): '{}' @ {}Hz",
+                                                        recorder.active_device_label(),
+                                                        sr
+                                                    ));
+                                                }
+                                                Ok(None) => {}
+                                                Err(e) => {
+                                                    drop(local_guard);
+                                                    drop(reservation);
+                                                    dbg_log(&format!("mic unavailable at RecordStart: {e}"));
+                                                    sound::play_error_with_preset(&cfg_now.sound_preset);
+                                                    coord.show_idle_error(&pipeline_overlay, "Mic unavailable");
+                                                    let _ = event_tx.try_send(AppEvent::Error(format!(
+                                                        "Mic error: {e}"
+                                                    )));
+                                                    continue;
+                                                }
+                                            }
+
+                                            let _gen = coord.begin_recording(reservation, &pipeline_overlay);
+                                            recording = true;
+                                            target_hwnd = hwnd;
+                                            pre_roll_len = recorder.start();
+                                            long_dictate_at_start = flags.lock().unwrap().long_dictate_active;
+                                            cfg_at_start = Some(cfg_now.clone());
+                                            active_local_guard = local_guard;
+
+                                            // Pre-warm cloud TLS socket while the user speaks (0ms handshake at release)
+                                            let pw_client = cloud_clients.primary.clone();
+                                            let pw_cfg = cfg_now.clone();
+                                            rt.spawn(async move {
+                                                whisper::prewarm_cloud(&pw_client, &pw_cfg).await;
+                                            });
+
+                                            active_chunks = if whisper::is_cloud_whisper(&cfg_now) {
+                                                Some(whisper::ChunkSession::new(
+                                                    sample_rate,
+                                                    cfg_now.clone(),
+                                                    cloud_clients.clone(),
+                                                    rt.handle().clone(),
+                                                ))
+                                            } else {
+                                                None
+                                            };
+
+                                            dbg_log(&format!("RecordStart hwnd={hwnd} pre_roll={pre_roll_len}"));
+                                            sound::play_start_with_preset(&cfg_now.sound_preset);
+                                            let _ = event_tx.try_send(AppEvent::RecordingStarted);
+                                        }
+                                        hotkey::HotkeyEvent::RecordStop if recording => {
+                                            recording = false;
+                                            let samples = recorder.stop();
+                                            let chunk_session = active_chunks.take();
+                                            let local_guard = active_local_guard.take();
+                                            let recorded_at = chrono::Local::now();
+                                            let (my_gen, my_seq) = coord.end_recording(&pipeline_overlay);
+                                            let cfg_pinned = cfg_at_start
+                                                .take()
+                                                .unwrap_or_else(|| shared_config.read().unwrap().clone());
+                                            dbg_log(&format!(
+                                                "RecordStop job#{my_seq} samples={} pre_roll={pre_roll_len} bg_chunks={}",
+                                                samples.len(),
+                                                chunk_session.as_ref().map(|c| c.chunks_dispatched()).unwrap_or(0)
+                                            ));
+                                            sound::play_stop_with_preset(&cfg_pinned.sound_preset);
+                                            let _ = event_tx.try_send(AppEvent::RecordingStopped);
+                                            spawn_transcription(
+                                                &rt,
+                                                samples,
+                                                sample_rate,
+                                                pre_roll_len,
+                                                target_hwnd,
+                                                long_dictate_at_start,
+                                                my_gen,
+                                                my_seq,
+                                                recorded_at,
+                                                cfg_pinned,
+                                                local_guard,
+                                                chunk_session,
+                                                &event_tx,
+                                                &flags,
+                                                &pipeline_overlay,
+                                                &cloud_clients,
+                                                &paste_guard,
+                                                &coord,
+                                            );
+                                        }
+                                        _ => {}
                                     }
                                 }
+                            }
+                        }
+                        recv(cmd_rx) -> msg => {
+                            if let Ok(first_cmd) = msg {
+                                let mut pending = vec![first_cmd];
+                                while let Ok(cmd) = cmd_rx.try_recv() {
+                                    pending.push(cmd);
+                                }
+                                for cmd in pending {
+                                    match cmd {
+                                        PipelineCmd::StartRecording if !recording => {
+                                            if !coord.check_server_ready_or_show(
+                                                &server_ready,
+                                                &pipeline_overlay,
+                                                &event_tx,
+                                            ) {
+                                                continue;
+                                            }
+                                            let reservation = coord.reserve_recording_start();
+                                            let (cfg_now, local_guard) = {
+                                                let g = shared_config.read().unwrap();
+                                                let cfg = g.clone();
+                                                let lg = LocalJobGuard::acquire(
+                                                    &cfg,
+                                                    &local_server_state,
+                                                    &pipeline_whisper_server,
+                                                );
+                                                (cfg, lg)
+                                            };
+                                            match recorder.ensure_stream_fast() {
+                                                Ok(Some((sr, reason))) => {
+                                                    sample_rate = sr;
+                                                    dbg_log(&format!("mic reopened ({reason}) @ {sr}Hz"));
+                                                }
+                                                Ok(None) => {}
+                                                Err(e) => {
+                                                    drop(local_guard);
+                                                    drop(reservation);
+                                                    dbg_log(&format!("mic unavailable at UI Start: {e}"));
+                                                    sound::play_error_with_preset(&cfg_now.sound_preset);
+                                                    coord.show_idle_error(&pipeline_overlay, "Mic unavailable");
+                                                    let _ = event_tx.try_send(AppEvent::Error(format!(
+                                                        "Mic error: {e}"
+                                                    )));
+                                                    continue;
+                                                }
+                                            }
+                                            let _gen = coord.begin_recording(reservation, &pipeline_overlay);
+                                            recording = true;
+                                            target_hwnd = 0; // Long Dictate never pastes
+                                            pre_roll_len = recorder.start();
+                                            long_dictate_at_start = true;
+                                            cfg_at_start = Some(cfg_now.clone());
+                                            active_local_guard = local_guard;
 
-                                let _gen = coord.begin_recording(reservation, &pipeline_overlay);
-                                recording = true;
-                                target_hwnd = hwnd;
-                                pre_roll_len = recorder.start();
-                                long_dictate_at_start = flags.lock().unwrap().long_dictate_active;
-                                dbg_log(&format!("RecordStart hwnd={hwnd} pre_roll={pre_roll_len}"));
-                                sound::play_start_with_preset(&Config::load().sound_preset);
-                                let _ = event_tx.try_send(AppEvent::RecordingStarted);
+                                            let pw_client = cloud_clients.primary.clone();
+                                            let pw_cfg = cfg_now.clone();
+                                            rt.spawn(async move {
+                                                whisper::prewarm_cloud(&pw_client, &pw_cfg).await;
+                                            });
+
+                                            active_chunks = if whisper::is_cloud_whisper(&cfg_now) {
+                                                Some(whisper::ChunkSession::new(
+                                                    sample_rate,
+                                                    cfg_now.clone(),
+                                                    cloud_clients.clone(),
+                                                    rt.handle().clone(),
+                                                ))
+                                            } else {
+                                                None
+                                            };
+
+                                            sound::play_start_with_preset(&cfg_now.sound_preset);
+                                            let _ = event_tx.try_send(AppEvent::RecordingStarted);
+                                        }
+                                        PipelineCmd::StopRecording if recording => {
+                                            recording = false;
+                                            let samples = recorder.stop();
+                                            let chunk_session = active_chunks.take();
+                                            let local_guard = active_local_guard.take();
+                                            let recorded_at = chrono::Local::now();
+                                            let (my_gen, my_seq) = coord.end_recording(&pipeline_overlay);
+                                            let cfg_pinned = cfg_at_start
+                                                .take()
+                                                .unwrap_or_else(|| shared_config.read().unwrap().clone());
+                                            sound::play_stop_with_preset(&cfg_pinned.sound_preset);
+                                            let _ = event_tx.try_send(AppEvent::RecordingStopped);
+                                            spawn_transcription(
+                                                &rt,
+                                                samples,
+                                                sample_rate,
+                                                pre_roll_len,
+                                                target_hwnd,
+                                                long_dictate_at_start,
+                                                my_gen,
+                                                my_seq,
+                                                recorded_at,
+                                                cfg_pinned,
+                                                local_guard,
+                                                chunk_session,
+                                                &event_tx,
+                                                &flags,
+                                                &pipeline_overlay,
+                                                &cloud_clients,
+                                                &paste_guard,
+                                                &coord,
+                                            );
+                                        }
+                                        PipelineCmd::SwitchMic(ref name) if !recording => {
+                                            recorder.set_device(name);
+                                            match recorder.reopen() {
+                                                Ok(sr) => {
+                                                    sample_rate = sr;
+                                                    let label = if name.is_empty() {
+                                                        "System default"
+                                                    } else {
+                                                        name
+                                                    };
+                                                    dbg_log(&format!("mic switched to '{label}' @ {sr}Hz"));
+                                                    let _ = event_tx.try_send(AppEvent::StatusUpdate(
+                                                        format!("Switched mic: {label}"),
+                                                    ));
+                                                }
+                                                Err(e) => {
+                                                    dbg_log(&format!("mic switch failed: {e}"));
+                                                    let _ = event_tx.try_send(AppEvent::Error(format!(
+                                                        "Mic switch failed: {e}"
+                                                    )));
+                                                }
+                                            }
+                                        }
+                                        PipelineCmd::SwitchMic(_) => {
+                                            let _ = event_tx.try_send(AppEvent::StatusUpdate(
+                                                "Can't switch mic while recording".into(),
+                                            ));
+                                        }
+                                        _ => {}
+                                    }
+                                }
                             }
-                            hotkey::HotkeyEvent::RecordStop if recording => {
-                                recording = false;
-                                let samples = recorder.stop();
-                                let recorded_at = chrono::Local::now();
-                                let (my_gen, my_seq) = coord.end_recording(&pipeline_overlay);
-                                dbg_log(&format!(
-                                    "RecordStop job#{my_seq} samples={} pre_roll={pre_roll_len}",
-                                    samples.len()
-                                ));
-                                sound::play_stop_with_preset(&Config::load().sound_preset);
-                                let _ = event_tx.try_send(AppEvent::RecordingStopped);
-                                spawn_transcription(
-                                    &rt,
-                                    samples,
-                                    sample_rate,
-                                    pre_roll_len,
-                                    target_hwnd,
-                                    long_dictate_at_start,
-                                    my_gen,
-                                    my_seq,
-                                    recorded_at,
-                                    &event_tx,
-                                    &flags,
-                                    &pipeline_overlay,
-                                    &http_client,
-                                    &paste_guard,
-                                    &coord,
-                                );
+                        }
+                        recv(mic_swap_rx) -> msg => {
+                            if let Ok(probed) = msg {
+                                if !recording && recorder.is_probe_compatible(&probed) {
+                                    let (sr, reason) = recorder.install_probed_stream(probed);
+                                    sample_rate = sr;
+                                    dbg_log(&format!(
+                                        "mic watchdog installed ({reason}): '{}' @ {}Hz",
+                                        recorder.active_device_label(),
+                                        sr
+                                    ));
+                                }
                             }
-                            _ => {}
+                        }
+                        recv(drain_tick) -> _ => {
+                            if recording {
+                                let live = recorder.live_samples();
+                                if let Some(ref mut cs) = active_chunks {
+                                    cs.maybe_extract_chunk(live, pre_roll_len);
+                                }
+                            } else {
+                                recorder.drain();
+                                if last_health_check.elapsed() >= Duration::from_millis(2500) {
+                                    last_health_check = Instant::now();
+                                    recorder.maybe_spawn_background_probe(&mic_swap_tx);
+                                }
+                            }
                         }
                     }
-
-                    // Drain UI commands (Long Dictate Start/Stop button, Mic switch)
-                    while let Ok(cmd) = cmd_rx.try_recv() {
-                        match cmd {
-                            PipelineCmd::StartRecording if !recording => {
-                                if !coord.check_server_ready_or_show(
-                                    &server_ready,
-                                    &pipeline_overlay,
-                                    &event_tx,
-                                ) {
-                                    continue;
-                                }
-                                let reservation = coord.reserve_recording_start();
-                                match recorder.ensure_stream() {
-                                    Ok(Some((sr, reason))) => {
-                                        sample_rate = sr;
-                                        dbg_log(&format!("mic reopened ({reason}) @ {sr}Hz"));
-                                    }
-                                    Ok(None) => {}
-                                    Err(e) => {
-                                        drop(reservation);
-                                        dbg_log(&format!("mic unavailable at UI Start: {e}"));
-                                        sound::play_error_with_preset(&Config::load().sound_preset);
-                                        coord.show_idle_error(&pipeline_overlay, "Mic unavailable");
-                                        let _ = event_tx.try_send(AppEvent::Error(format!(
-                                            "Mic error: {e}"
-                                        )));
-                                        continue;
-                                    }
-                                }
-                                let _gen = coord.begin_recording(reservation, &pipeline_overlay);
-                                recording = true;
-                                target_hwnd = 0; // Long Dictate never pastes
-                                pre_roll_len = recorder.start();
-                                long_dictate_at_start = true;
-                                sound::play_start_with_preset(&Config::load().sound_preset);
-                                let _ = event_tx.try_send(AppEvent::RecordingStarted);
-                            }
-                            PipelineCmd::StopRecording if recording => {
-                                recording = false;
-                                let samples = recorder.stop();
-                                let recorded_at = chrono::Local::now();
-                                let (my_gen, my_seq) = coord.end_recording(&pipeline_overlay);
-                                sound::play_stop_with_preset(&Config::load().sound_preset);
-                                let _ = event_tx.try_send(AppEvent::RecordingStopped);
-                                spawn_transcription(
-                                    &rt,
-                                    samples,
-                                    sample_rate,
-                                    pre_roll_len,
-                                    target_hwnd,
-                                    long_dictate_at_start,
-                                    my_gen,
-                                    my_seq,
-                                    recorded_at,
-                                    &event_tx,
-                                    &flags,
-                                    &pipeline_overlay,
-                                    &http_client,
-                                    &paste_guard,
-                                    &coord,
-                                );
-                            }
-                            PipelineCmd::SwitchMic(ref name) if !recording => {
-                                recorder.set_device(name);
-                                match recorder.reopen() {
-                                    Ok(sr) => {
-                                        sample_rate = sr;
-                                        let label = if name.is_empty() {
-                                            "System default"
-                                        } else {
-                                            name
-                                        };
-                                        dbg_log(&format!("mic switched to '{label}' @ {sr}Hz"));
-                                        let _ = event_tx.try_send(AppEvent::StatusUpdate(
-                                            format!("Switched mic: {label}"),
-                                        ));
-                                    }
-                                    Err(e) => {
-                                        dbg_log(&format!("mic switch failed: {e}"));
-                                        let _ = event_tx.try_send(AppEvent::Error(format!(
-                                            "Mic switch failed: {e}"
-                                        )));
-                                    }
-                                }
-                            }
-                            PipelineCmd::SwitchMic(_) => {
-                                let _ = event_tx.try_send(AppEvent::StatusUpdate(
-                                    "Can't switch mic while recording".into(),
-                                ));
-                            }
-                            _ => {}
-                        }
-                    }
-
-                    std::thread::sleep(Duration::from_millis(10));
                 }
             })
             .expect("failed to spawn pipeline thread");
@@ -1245,8 +1602,13 @@ fn main() -> eframe::Result<()> {
 
     // ── egui window ───────────────────────────────────────────────────────────
     let store_for_app = Arc::clone(&store);
+    let store_writer_for_app = store_writer.clone();
     let flags_for_app = Arc::clone(&flags);
     let config_for_app = config.clone();
+    let shared_config_for_app = Arc::clone(&shared_config);
+    let local_state_for_app = Arc::clone(&local_server_state);
+    let shutting_down_for_app = Arc::clone(&shutting_down);
+    let active_history_for_app = Arc::clone(&active_history_jobs);
     #[cfg(target_os = "macos")]
     let overlay_for_app = Arc::clone(&shared_overlay);
     let event_tx_for_app = event_tx.clone();
@@ -1271,7 +1633,7 @@ fn main() -> eframe::Result<()> {
                 }
             }
 
-            Ok(Box::new(PhonixApp::new(
+            let mut app = PhonixApp::new(
                 cc,
                 store_for_app,
                 config_for_app,
@@ -1283,9 +1645,24 @@ fn main() -> eframe::Result<()> {
                 tray_menu_ids,
                 activate_event_handle,
                 tray_whisper_server,
-            )))
+            );
+            app.attach_shared_config(shared_config_for_app);
+            app.attach_store_writer(store_writer_for_app);
+            app.attach_local_server_state(local_state_for_app);
+            app.attach_shutdown_quiesce(shutting_down_for_app, active_history_for_app);
+            Ok(Box::new(app))
         }),
     );
+
+    // Quiesce in-flight history producers before flushing the latest revision to disk.
+    shutting_down.store(true, Ordering::Release);
+    let quiesce_deadline = Instant::now() + Duration::from_millis(1500);
+    while active_history_jobs.load(Ordering::Acquire) > 0 && Instant::now() < quiesce_deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if !store_writer.flush() {
+        dbg_log("warning: history flush did not confirm latest revision before exit");
+    }
 
     // Ensure the managed local GPU server is stopped on normal window exit too
     // (when close_to_tray is disabled), even while the detached tray thread holds an Arc clone.

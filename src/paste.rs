@@ -106,12 +106,12 @@ fn keep_current_clipboard() {
     owner.generation = owner.generation.wrapping_add(1);
 }
 
-/// Restore previous clipboard contents asynchronously after 250ms, ONLY if no
+/// Restore previous clipboard contents asynchronously after 450ms, ONLY if no
 /// newer paste occurred AND the OS clipboard sequence counter is untouched.
 fn schedule_clipboard_restore(my_gen: u64, expected_seq: u64) {
     std::thread::spawn(move || {
         use arboard::Clipboard;
-        std::thread::sleep(Duration::from_millis(250));
+        std::thread::sleep(Duration::from_millis(450));
         let mut owner = clipboard_owner().lock().unwrap();
         if owner.generation != my_gen {
             return;

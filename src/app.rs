@@ -1,11 +1,12 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crossbeam_channel::Sender;
 use egui::{Align, Color32, Layout, RichText, ScrollArea, TextEdit, Vec2};
 
-use crate::store::Store;
+use crate::store::{Store, StoreWriter};
 use crate::config::Config;
 use crate::config::{SoundPreset, LocalModelSize};
 use crate::hotkey;
@@ -63,12 +64,160 @@ pub struct SharedFlags {
     pub paste_in_progress: bool,
 }
 
+// ── Shared Local Whisper Server Coordinator ───────────────────────────────────
+
+/// Serialized state coordinating the managed local Whisper server between
+/// Settings Save (UI thread) and in-flight local transcription jobs.
+///
+/// Always mutate under this single mutex so switching away from Local can never
+/// race with a new job starting or the final job finishing.
+#[derive(Debug, Default)]
+pub struct LocalServerState {
+    pub active_jobs: usize,
+    pub stop_when_idle: bool,
+    pub stopped: bool,
+}
+
+/// Coalesced inbox bridging `phonix-ui-waker` and `PhonixApp::update()`.
+///
+/// - Latest-only slots (`is_recording`, `latest_status`) overwrite in O(1).
+/// - Dedicated update slot (`latest_update` + `pending_update_available`) is
+///   NEVER evicted by transcriptions or errors.
+/// - Dedicated Long Dictate queue (`long_dictate_texts`) preserves EVERY Long
+///   Dictate append until the editor consumes it.
+/// - Bounded general queue (`cap 256`) holds normal auto-paste `Transcribed`
+///   and `Error` notifications.
+const MAX_GENERAL_ONE_SHOT_EVENTS: usize = 256;
+
+#[derive(Default)]
+struct UiEventInbox {
+    is_recording: Option<bool>,
+    latest_status: Option<String>,
+    /// True when `latest_status` was written AFTER the latest status-bearing
+    /// event (`Transcribed` / `Error`) so `update()` applies status in order.
+    status_after_oneshot: bool,
+    /// True when the latest status-bearing one-shot event was a Long Dictate
+    /// `Transcribed` rather than a general event, preserving exact status order.
+    last_oneshot_was_long_dictate: bool,
+    /// Dedicated update-availability metadata so a subsequent `UpdateDownloaded`
+    /// or `UpdateFailed` before the next paint never loses `update_info`.
+    pending_update_available: Option<(String, String, String)>,
+    /// Dedicated latest update event (`UpdateAvailable` / `UpdateDownloaded` /
+    /// `UpdateFailed`) — NEVER evicted by transcriptions or errors.
+    latest_update: Option<AppEvent>,
+    /// Dedicated Long Dictate append queue — NEVER evicted until consumed.
+    long_dictate_texts: VecDeque<String>,
+    /// Bounded general queue (cap 256) for normal auto-paste `Transcribed`
+    /// (`for_long_dictate: false`) and `Error(String)`.
+    general_events: VecDeque<AppEvent>,
+}
+
+impl UiEventInbox {
+    fn push(&mut self, event: AppEvent) {
+        match event {
+            AppEvent::RecordingStarted => {
+                self.is_recording = Some(true);
+                self.latest_status = Some("Recording...".into());
+                self.status_after_oneshot = true;
+            }
+            AppEvent::RecordingStopped => {
+                self.is_recording = Some(false);
+                self.latest_status = Some("Transcribing...".into());
+                self.status_after_oneshot = true;
+            }
+            AppEvent::StatusUpdate(s) => {
+                self.latest_status = Some(s);
+                self.status_after_oneshot = true;
+            }
+            AppEvent::Transcribed {
+                text,
+                for_long_dictate: true,
+            } => {
+                self.long_dictate_texts.push_back(text);
+                self.status_after_oneshot = false;
+                self.last_oneshot_was_long_dictate = true;
+            }
+            ev @ (AppEvent::Transcribed {
+                for_long_dictate: false,
+                ..
+            }
+            | AppEvent::Error(_)) => {
+                if self.general_events.len() >= MAX_GENERAL_ONE_SHOT_EVENTS {
+                    self.general_events.pop_front();
+                }
+                self.general_events.push_back(ev);
+                self.status_after_oneshot = false;
+                self.last_oneshot_was_long_dictate = false;
+            }
+            AppEvent::UpdateAvailable {
+                version,
+                url,
+                download_url,
+            } => {
+                self.pending_update_available =
+                    Some((version.clone(), url.clone(), download_url.clone()));
+                self.latest_update = Some(AppEvent::UpdateAvailable {
+                    version,
+                    url,
+                    download_url,
+                });
+            }
+            ev @ (AppEvent::UpdateDownloaded { .. } | AppEvent::UpdateFailed(_)) => {
+                self.latest_update = Some(ev);
+            }
+        }
+    }
+}
+
+/// Signal shutdown to history producers, wait briefly (up to 1500ms) for in-flight
+/// history jobs to finish submitting, and flush `StoreWriter` to disk.
+fn quiesce_and_flush_store(
+    quiesce: &Arc<Mutex<Option<(Arc<AtomicBool>, Arc<AtomicUsize>)>>>,
+    store_writer: &Arc<Mutex<Option<StoreWriter>>>,
+) -> bool {
+    if let Some((shutting_down, active_history_jobs)) =
+        quiesce.lock().ok().and_then(|g| g.clone())
+    {
+        shutting_down.store(true, Ordering::Release);
+        let deadline = Instant::now() + std::time::Duration::from_millis(1500);
+        while active_history_jobs.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let remaining = active_history_jobs.load(Ordering::Acquire);
+        if remaining > 0 {
+            eprintln!(
+                "[phonix/quit] timed out waiting for {remaining} active history job(s) before flush"
+            );
+        }
+    }
+    if let Some(writer) = store_writer.lock().ok().and_then(|g| g.clone()) {
+        let flushed = writer.flush();
+        if !flushed {
+            eprintln!(
+                "[phonix/quit] warning: StoreWriter::flush() did not persist the latest revision"
+            );
+        }
+        return flushed;
+    }
+    true
+}
+
+struct CachedHistoryEntry {
+    id: String,
+    text: String,
+    timestamp_label: String,
+    preview: String,
+}
+
 // ── App ───────────────────────────────────────────────────────────────────────
 
 pub struct PhonixApp {
     pub store: Arc<Mutex<Store>>,
+    store_writer: Arc<Mutex<Option<StoreWriter>>>,
+    shutdown_quiesce: Arc<Mutex<Option<(Arc<AtomicBool>, Arc<AtomicUsize>)>>>,
     pub config: Config,
     pub flags: Arc<Mutex<SharedFlags>>,
+    shared_config: Option<Arc<std::sync::RwLock<Config>>>,
 
     // UI state
     status: String,
@@ -78,8 +227,14 @@ pub struct PhonixApp {
     copy_flash: Option<(String, Instant)>, // entry id that was just copied
     settings_saved_flash: Option<Instant>,
 
-    // Channel to receive events from the pipeline
-    event_rx: crossbeam_channel::Receiver<AppEvent>,
+    // Cached history view state (avoids cloning all entries every frame)
+    cached_entries: Vec<CachedHistoryEntry>,
+    cached_store_sig: (usize, Option<String>),
+    history_dirty: bool,
+    history_visible_limit: usize,
+
+    // Split event inbox populated by `phonix-ui-waker`
+    ui_inbox: Arc<Mutex<UiEventInbox>>,
     // Sender clone so UI can trigger background tasks (e.g. update downloads)
     event_tx: crossbeam_channel::Sender<AppEvent>,
     // Channel to send commands to the pipeline (e.g. Start/Stop from Long Dictate)
@@ -87,6 +242,16 @@ pub struct PhonixApp {
 
     // System tray (lives on the main thread)
     tray: Option<tray_icon::TrayIcon>,
+    tray_idle_icon: Option<tray_icon::Icon>,
+    tray_rec_icon: Option<tray_icon::Icon>,
+    last_tray_recording: bool,
+
+    // Managed local Whisper server handle (for stopping when switching away from Local)
+    whisper_server: Option<Arc<Mutex<crate::server::WhisperServer>>>,
+    local_server_state: Option<Arc<Mutex<LocalServerState>>>,
+    active_local_jobs: Option<Arc<AtomicUsize>>,
+    stop_local_when_idle: Option<Arc<AtomicBool>>,
+    local_server_stopped: bool,
 
     // Track startup settings that require restart to take effect
     startup_record_key: String,
@@ -101,10 +266,11 @@ pub struct PhonixApp {
     // Tracks the combo being held during "Record a key" (e.g. "LeftCtrl+LeftShift")
     pending_combo: Option<String>,
 
-    // Cached list of audio input devices (name, is_default)
+    // Cached list of audio input devices (name, is_default) populated off-thread
     input_devices: Vec<(String, bool)>,
-    // When the device list was last refreshed
-    devices_refreshed: Instant,
+    devices_refreshed: Option<Instant>,
+    devices_pending: Arc<Mutex<Option<Vec<(String, bool)>>>>,
+    devices_refresh_in_flight: Arc<AtomicBool>,
 
     // Update notification from GitHub releases: (version, url, download_url)
     update_info: Option<(String, String, String)>,
@@ -145,21 +311,40 @@ impl PhonixApp {
 
         // Wake the UI only when the pipeline actually sends something, so an
         // idle app draws zero frames (it used to force 20 redraws/sec forever).
-        let event_rx = {
-            let (ui_tx, ui_rx) = crossbeam_channel::unbounded();
+        // Split high-frequency latest-only events from preserved one-shot events so
+        // recording/status churn while hidden in the tray NEVER evicts Long Dictate
+        // transcriptions, errors, or update completions.
+        let ui_inbox = Arc::new(Mutex::new(UiEventInbox::default()));
+        {
+            let inbox = Arc::clone(&ui_inbox);
             let ctx = cc.egui_ctx.clone();
             std::thread::Builder::new()
                 .name("phonix-ui-waker".into())
                 .spawn(move || {
                     for ev in event_rx {
-                        if ui_tx.send(ev).is_err() {
-                            break;
+                        if let Ok(mut guard) = inbox.lock() {
+                            guard.push(ev);
                         }
                         ctx.request_repaint();
                     }
                 })
                 .expect("failed to spawn ui waker thread");
-            ui_rx
+        }
+
+        // Unified StoreWriter + shutdown quiesce slots shared with the tray Quit handler
+        // so Quit quiesces active history producers and flushes before exiting.
+        let store_writer: Arc<Mutex<Option<StoreWriter>>> = Arc::new(Mutex::new(None));
+        let shutdown_quiesce: Arc<Mutex<Option<(Arc<AtomicBool>, Arc<AtomicUsize>)>>> =
+            Arc::new(Mutex::new(None));
+
+        // Pre-build both tray icons once at startup to avoid per-event rasterization.
+        let (tray_idle_icon, tray_rec_icon) = if tray.is_some() {
+            (
+                Some(crate::make_tray_icon_rgb(100, 180, 255)),
+                Some(crate::make_tray_icon_rgb(235, 65, 65)),
+            )
+        } else {
+            (None, None)
         };
 
         // Shared flag: tray event thread sets this when "Open" is clicked.
@@ -181,7 +366,9 @@ impl PhonixApp {
                 ctx.request_repaint();
             };
 
-            let quit_server = whisper_server;
+            let quit_server = whisper_server.clone();
+            let quit_store_writer = Arc::clone(&store_writer);
+            let quit_shutdown_quiesce = Arc::clone(&shutdown_quiesce);
             std::thread::Builder::new()
                 .name("phonix-tray-events".into())
                 .spawn(move || loop {
@@ -198,6 +385,11 @@ impl PhonixApp {
                     while let Ok(event) = tray_icon::menu::MenuEvent::receiver().try_recv() {
                         if let Some(ref qid) = quit_id {
                             if event.id == *qid {
+                                // Quiesce active history producers, then flush pending revisions before exiting.
+                                quiesce_and_flush_store(
+                                    &quit_shutdown_quiesce,
+                                    &quit_store_writer,
+                                );
                                 // Stop ONLY the exact child server this Phonix instance spawned.
                                 if let Some(ref srv) = quit_server {
                                     if let Ok(mut s) = srv.lock() {
@@ -226,20 +418,35 @@ impl PhonixApp {
         let startup_whisper_provider = config.whisper_provider.clone();
         let startup_local_model_size = config.local_model_size.clone();
         let initial_status = format!("Ready - hold {} to dictate", hotkey::format_hotkey_display(&config.record_key));
-        Self {
+        let mut app = Self {
             store,
+            store_writer,
+            shutdown_quiesce,
             config,
             flags,
+            shared_config: None,
             status: initial_status,
             is_recording: false,
             active_tab: Tab::History,
             long_dictate_text: String::new(),
             copy_flash: None,
             settings_saved_flash: None,
-            event_rx,
+            cached_entries: Vec::new(),
+            cached_store_sig: (0, None),
+            history_dirty: true,
+            history_visible_limit: 50,
+            ui_inbox,
             event_tx,
             cmd_tx,
             tray,
+            tray_idle_icon,
+            tray_rec_icon,
+            last_tray_recording: false,
+            whisper_server,
+            local_server_state: None,
+            active_local_jobs: None,
+            stop_local_when_idle: None,
+            local_server_stopped: false,
             startup_record_key,
             startup_whisper_provider,
             startup_local_model_size,
@@ -247,14 +454,134 @@ impl PhonixApp {
             focus_long_dictate_text: false,
             listening_for_key: false,
             pending_combo: None,
-            input_devices: crate::audio::list_input_devices(),
-            devices_refreshed: Instant::now(),
+            input_devices: Vec::new(),
+            devices_refreshed: None,
+            devices_pending: Arc::new(Mutex::new(None)),
+            devices_refresh_in_flight: Arc::new(AtomicBool::new(false)),
             update_info: None,
             update_dismissed: false,
             update_downloading: false,
             update_installer_path: None,
             update_error: None,
             tray_open_requested,
+        };
+        app.trigger_device_refresh(&cc.egui_ctx);
+        app
+    }
+
+    /// Attach a shared in-memory config so Settings saves update the hot path
+    /// immediately without requiring disk reloads on every recording.
+    #[allow(dead_code)]
+    pub fn attach_shared_config(&mut self, shared: Arc<std::sync::RwLock<Config>>) {
+        self.shared_config = Some(shared);
+    }
+
+    /// Attach the unified revision-ordered `StoreWriter` so History deletes,
+    /// Clear All, and tray Quit all route through the exact same writer.
+    #[allow(dead_code)]
+    pub fn attach_store_writer(&mut self, writer: StoreWriter) {
+        if let Ok(mut slot) = self.store_writer.lock() {
+            *slot = Some(writer);
+        }
+    }
+
+    /// Attach serialized local-Whisper coordinator state so Settings Save and
+    /// in-flight local dictations coordinate stop/resume under a single mutex.
+    #[allow(dead_code)]
+    pub fn attach_local_server_state(&mut self, state: Arc<Mutex<LocalServerState>>) {
+        self.local_server_state = Some(state);
+    }
+
+    /// Attach shutdown quiesce signals so tray Quit / exit drains active history
+    /// producers before flushing `StoreWriter` to disk.
+    #[allow(dead_code)]
+    pub fn attach_shutdown_quiesce(
+        &mut self,
+        shutting_down: Arc<AtomicBool>,
+        active_history_jobs: Arc<AtomicUsize>,
+    ) {
+        if let Ok(mut slot) = self.shutdown_quiesce.lock() {
+            *slot = Some((shutting_down, active_history_jobs));
+        }
+    }
+
+    /// Attach in-flight local-Whisper job guards so switching away from Local in
+    /// Settings defers stopping the managed server until active dictations finish.
+    #[allow(dead_code)]
+    pub fn attach_local_job_guards(
+        &mut self,
+        active: Arc<AtomicUsize>,
+        stop_when_idle: Arc<AtomicBool>,
+    ) {
+        self.active_local_jobs = Some(active);
+        self.stop_local_when_idle = Some(stop_when_idle);
+    }
+
+    fn current_store_writer(&self) -> Option<StoreWriter> {
+        self.store_writer.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn clear_history_store(&self) {
+        if let Some(writer) = self.current_store_writer() {
+            let snap = {
+                let mut store = self.store.lock().unwrap();
+                store.clear_and_snapshot()
+            };
+            if let Ok((rev, json)) = snap {
+                writer.submit(rev, json);
+            }
+        } else {
+            self.store.lock().unwrap().clear();
+        }
+    }
+
+    fn remove_history_entry(&self, id: &str) {
+        if let Some(writer) = self.current_store_writer() {
+            let snap = {
+                let mut store = self.store.lock().unwrap();
+                store.remove_and_snapshot(id)
+            };
+            if let Ok((rev, json)) = snap {
+                writer.submit(rev, json);
+            }
+        } else {
+            self.store.lock().unwrap().remove(id);
+        }
+    }
+
+    fn sync_shared_config(&self, cfg: &Config) {
+        if let Some(ref shared) = self.shared_config {
+            if let Ok(mut w) = shared.write() {
+                *w = cfg.clone();
+            }
+        }
+    }
+
+    fn trigger_device_refresh(&mut self, ctx: &egui::Context) {
+        if self
+            .devices_refresh_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let pending = Arc::clone(&self.devices_pending);
+        let in_flight = Arc::clone(&self.devices_refresh_in_flight);
+        let ctx = ctx.clone();
+        if std::thread::Builder::new()
+            .name("phonix-audio-enum".into())
+            .spawn(move || {
+                let devices = crate::audio::list_input_devices();
+                if let Ok(mut slot) = pending.lock() {
+                    *slot = Some(devices);
+                }
+                in_flight.store(false, Ordering::Release);
+                ctx.request_repaint();
+            })
+            .is_err()
+        {
+            self.devices_refresh_in_flight
+                .store(false, Ordering::Release);
         }
     }
 
@@ -269,31 +596,31 @@ impl PhonixApp {
 
         // ── Widget styles ────────────────────────────────────────────
         visuals.widgets.noninteractive.bg_fill = Theme::BG_CARD;
-        visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, Theme::TEXT_SECONDARY);
-        visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(0.5, Theme::BORDER_SUBTLE);
+        visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, Theme::TEXT_SECONDARY);
+        visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(0.5_f32, Theme::BORDER_SUBTLE);
         visuals.widgets.noninteractive.rounding = egui::Rounding::same(8.0);
 
         visuals.widgets.inactive.bg_fill = Color32::from_rgb(42, 42, 55);
-        visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, Theme::TEXT_PRIMARY);
-        visuals.widgets.inactive.bg_stroke = egui::Stroke::new(0.5, Theme::BORDER_SUBTLE);
+        visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, Theme::TEXT_PRIMARY);
+        visuals.widgets.inactive.bg_stroke = egui::Stroke::new(0.5_f32, Theme::BORDER_SUBTLE);
         visuals.widgets.inactive.rounding = egui::Rounding::same(6.0);
 
         visuals.widgets.hovered.bg_fill = Color32::from_rgb(38, 38, 50);
-        visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, Theme::TEXT_PRIMARY);
-        visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, Theme::ACCENT);
+        visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, Theme::TEXT_PRIMARY);
+        visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, Theme::ACCENT);
         visuals.widgets.hovered.rounding = egui::Rounding::same(6.0);
 
         visuals.widgets.active.bg_fill = Theme::ACCENT;
-        visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0, Color32::WHITE);
-        visuals.widgets.active.bg_stroke = egui::Stroke::new(0.0, Color32::TRANSPARENT);
+        visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, Color32::WHITE);
+        visuals.widgets.active.bg_stroke = egui::Stroke::new(0.0_f32, Color32::TRANSPARENT);
         visuals.widgets.active.rounding = egui::Rounding::same(6.0);
 
         visuals.widgets.open.bg_fill = Color32::from_rgb(42, 42, 55);
-        visuals.widgets.open.fg_stroke = egui::Stroke::new(1.0, Theme::TEXT_PRIMARY);
+        visuals.widgets.open.fg_stroke = egui::Stroke::new(1.0_f32, Theme::TEXT_PRIMARY);
         visuals.widgets.open.rounding = egui::Rounding::same(6.0);
 
         visuals.selection.bg_fill = Color32::from_rgba_premultiplied(100, 140, 255, 60);
-        visuals.selection.stroke = egui::Stroke::new(1.0, Theme::ACCENT);
+        visuals.selection.stroke = egui::Stroke::new(1.0_f32, Theme::ACCENT);
 
         // ── Window chrome ────────────────────────────────────────────
         visuals.window_shadow = egui::epaint::Shadow {
@@ -338,50 +665,253 @@ impl PhonixApp {
     }
 }
 
-impl eframe::App for PhonixApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // ── Poll events from pipeline ─────────────────────────────────────────
-        while let Ok(event) = self.event_rx.try_recv() {
-            match event {
-                AppEvent::RecordingStarted => {
-                    self.is_recording = true;
-                    self.status = "Recording...".into();
-                    self.set_tray_recording(true);
-                    // Overlay and sound are owned exclusively by the pipeline thread
-                }
-                AppEvent::RecordingStopped => {
-                    self.is_recording = false;
-                    self.status = "Transcribing...".into();
-                    self.set_tray_recording(false);
-                }
-                // History is saved by the pipeline, so it persists even while hidden.
-                AppEvent::Transcribed { text, for_long_dictate } => {
-                    self.status = format!("Ready - hold {} to dictate", hotkey::format_hotkey_display(&self.config.record_key));
-                    if for_long_dictate {
-                        if !self.long_dictate_text.is_empty() {
-                            self.long_dictate_text.push(' ');
-                        }
-                        self.long_dictate_text.push_str(&text);
-                        self.active_tab = Tab::LongDictate;
-                    }
-                }
-                AppEvent::StatusUpdate(ref s) => {
-                    self.status = s.clone();
-                }
-                AppEvent::Error(e) => {
-                    self.status = format!("Error: {e}");
-                }
-                AppEvent::UpdateAvailable { version, url, download_url } => {
+impl PhonixApp {
+    fn drain_inbox(&mut self) {
+        let (
+            latest_rec,
+            latest_status,
+            status_after_oneshot,
+            last_oneshot_was_long_dictate,
+            pending_update_available,
+            latest_update,
+            long_dictate_texts,
+            general_events,
+        ) = {
+            let mut inbox = self.ui_inbox.lock().unwrap();
+            (
+                inbox.is_recording.take(),
+                inbox.latest_status.take(),
+                inbox.status_after_oneshot,
+                inbox.last_oneshot_was_long_dictate,
+                inbox.pending_update_available.take(),
+                inbox.latest_update.take(),
+                std::mem::take(&mut inbox.long_dictate_texts),
+                std::mem::take(&mut inbox.general_events),
+            )
+        };
+
+        if let Some(rec) = latest_rec {
+            self.is_recording = rec;
+        }
+        if !status_after_oneshot {
+            if let Some(ref s) = latest_status {
+                self.status = s.clone();
+            }
+        }
+
+        if let Some(info) = pending_update_available {
+            self.update_info = Some(info);
+        }
+        if let Some(update_ev) = latest_update {
+            match update_ev {
+                AppEvent::UpdateAvailable {
+                    version,
+                    url,
+                    download_url,
+                } => {
                     self.update_info = Some((version, url, download_url));
                 }
                 AppEvent::UpdateDownloaded { installer_path } => {
                     self.update_downloading = false;
+                    self.update_error = None;
                     self.update_installer_path = Some(installer_path);
                 }
                 AppEvent::UpdateFailed(e) => {
+                    eprintln!("[phonix/update] update failed: {e}");
                     self.update_downloading = false;
                     self.update_error = Some(e);
                 }
+                _ => {}
+            }
+        }
+
+        let apply_general = |app: &mut Self, events: VecDeque<AppEvent>| {
+            for event in events {
+                match event {
+                    AppEvent::Transcribed { .. } => {
+                        app.history_dirty = true;
+                        app.status = format!(
+                            "Ready - hold {} to dictate",
+                            hotkey::format_hotkey_display(&app.config.record_key)
+                        );
+                    }
+                    AppEvent::Error(e) => {
+                        app.status = format!("Error: {e}");
+                    }
+                    _ => {}
+                }
+            }
+        };
+
+        let apply_long_dictate = |app: &mut Self, texts: VecDeque<String>| {
+            if texts.is_empty() {
+                return;
+            }
+            app.history_dirty = true;
+            app.status = format!(
+                "Ready - hold {} to dictate",
+                hotkey::format_hotkey_display(&app.config.record_key)
+            );
+            for text in texts {
+                if !app.long_dictate_text.is_empty() {
+                    app.long_dictate_text.push(' ');
+                }
+                app.long_dictate_text.push_str(&text);
+            }
+            app.active_tab = Tab::LongDictate;
+        };
+
+        if last_oneshot_was_long_dictate {
+            apply_general(self, general_events);
+            apply_long_dictate(self, long_dictate_texts);
+        } else {
+            apply_long_dictate(self, long_dictate_texts);
+            apply_general(self, general_events);
+        }
+
+        if status_after_oneshot {
+            if let Some(s) = latest_status {
+                self.status = s;
+            }
+        }
+    }
+
+    fn apply_local_server_transition(&mut self, using_managed_local: bool) {
+        if let Some(ref state_arc) = self.local_server_state {
+            if let Some(ref srv) = self.whisper_server {
+                if !using_managed_local {
+                    let (deferred, should_stop_now) = {
+                        let mut st = state_arc.lock().unwrap();
+                        if st.stopped {
+                            (false, false)
+                        } else if st.active_jobs > 0 {
+                            st.stop_when_idle = true;
+                            (true, false)
+                        } else {
+                            st.stop_when_idle = false;
+                            st.stopped = true;
+                            (false, true)
+                        }
+                    };
+                    self.local_server_stopped = true;
+                    if deferred {
+                        self.status =
+                            "Saved — local server will stop after current dictation finishes."
+                                .into();
+                    } else if should_stop_now {
+                        if let Ok(mut s) = srv.lock() {
+                            s.stop();
+                        }
+                    }
+                } else {
+                    let resumed = {
+                        let mut st = state_arc.lock().unwrap();
+                        if !st.stopped {
+                            st.stop_when_idle = false;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    self.local_server_stopped = !resumed;
+                }
+            }
+            return;
+        }
+
+        // Legacy fallback when only `attach_local_job_guards` is attached.
+        if !using_managed_local {
+            if let Some(ref srv) = self.whisper_server {
+                let in_flight = self
+                    .active_local_jobs
+                    .as_ref()
+                    .map(|c| c.load(Ordering::Acquire))
+                    .unwrap_or(0);
+                if in_flight > 0 {
+                    if let Some(ref defer) = self.stop_local_when_idle {
+                        defer.store(true, Ordering::Release);
+                        let still_in_flight = self
+                            .active_local_jobs
+                            .as_ref()
+                            .map(|c| c.load(Ordering::Acquire))
+                            .unwrap_or(0);
+                        if still_in_flight == 0 && defer.swap(false, Ordering::AcqRel) {
+                            if let Ok(mut s) = srv.lock() {
+                                s.stop();
+                            }
+                            self.local_server_stopped = true;
+                        } else {
+                            self.local_server_stopped = true;
+                            self.status =
+                                "Saved — local server will stop after current dictation finishes."
+                                    .into();
+                        }
+                    } else {
+                        self.local_server_stopped = true;
+                        self.status =
+                            "Saved — local server will stop after current dictation finishes."
+                                .into();
+                    }
+                } else {
+                    if let Some(ref defer) = self.stop_local_when_idle {
+                        defer.store(false, Ordering::Release);
+                    }
+                    if let Ok(mut s) = srv.lock() {
+                        s.stop();
+                    }
+                    self.local_server_stopped = true;
+                }
+            }
+        } else if let Some(ref defer) = self.stop_local_when_idle {
+            if defer.swap(false, Ordering::AcqRel) {
+                self.local_server_stopped = false;
+            }
+        }
+    }
+
+    fn render_ui(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::none()
+                    .fill(Theme::BG_BASE)
+                    .inner_margin(egui::Margin::symmetric(16.0, 12.0)),
+            )
+            .show(ctx, |ui| {
+                self.render_update_banner(ui);
+                self.render_header(ui);
+                ui.add_space(8.0);
+                self.render_tabs(ui);
+                ui.add_space(8.0);
+
+                match self.active_tab {
+                    Tab::History => self.render_history(ui),
+                    Tab::LongDictate => self.render_long_dictate(ui),
+                    Tab::Settings => self.render_settings(ui),
+                }
+            });
+    }
+}
+
+impl eframe::App for PhonixApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        quiesce_and_flush_store(&self.shutdown_quiesce, &self.store_writer);
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // ── Drain coalesced latest state + preserved queues ──────────────────
+        self.drain_inbox();
+
+        // Update tray icon at most once per frame when recording state changes.
+        if self.is_recording != self.last_tray_recording {
+            self.last_tray_recording = self.is_recording;
+            self.set_tray_recording(self.is_recording);
+        }
+
+        // Pick up completed off-thread audio device enumeration without blocking UI.
+        if let Ok(mut slot) = self.devices_pending.try_lock() {
+            if let Some(devices) = slot.take() {
+                self.input_devices = devices;
+                self.devices_refreshed = Some(Instant::now());
             }
         }
 
@@ -427,30 +957,24 @@ impl eframe::App for PhonixApp {
         }
 
         // ── Render ────────────────────────────────────────────────────────────
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::none()
-                    .fill(Theme::BG_BASE)
-                    .inner_margin(egui::Margin::symmetric(16.0, 12.0)),
-            )
-            .show(ctx, |ui| {
-                self.render_update_banner(ui);
-                self.render_header(ui);
-                ui.add_space(8.0);
-                self.render_tabs(ui);
-                ui.add_space(8.0);
-
-                match self.active_tab {
-                    Tab::History => self.render_history(ui),
-                    Tab::LongDictate => self.render_long_dictate(ui),
-                    Tab::Settings => self.render_settings(ui),
-                }
-            });
+        self.render_ui(ctx);
     }
 }
 
 impl PhonixApp {
     // ── Header ────────────────────────────────────────────────────────────────
+
+    fn dismiss_update(&mut self, version: &str) {
+        self.update_dismissed = true;
+        // Persist so this version isn't shown again on restart without saving
+        // unrelated unconfirmed Settings tab edits.
+        self.config.update_dismissed_version = version.to_string();
+        let mut cfg = Config::load();
+        cfg.update_dismissed_version = version.to_string();
+        if cfg.save().is_ok() {
+            self.sync_shared_config(&cfg);
+        }
+    }
 
     fn render_update_banner(&mut self, ui: &mut egui::Ui) {
         if self.update_dismissed {
@@ -464,7 +988,7 @@ impl PhonixApp {
         egui::Frame::none()
             .fill(Color32::from_rgb(25, 35, 55))
             .rounding(egui::Rounding::same(8.0))
-            .stroke(egui::Stroke::new(1.0, Theme::ACCENT))
+            .stroke(egui::Stroke::new(1.0_f32, Theme::ACCENT))
             .inner_margin(egui::Margin::symmetric(12.0, 8.0))
             .show(ui, |ui| {
                 // Installer downloaded and ready to install
@@ -503,10 +1027,9 @@ impl PhonixApp {
                 }
                 // Download failed
                 else if self.update_error.is_some() {
-                    let err_msg = self.update_error.clone().unwrap();
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(format!("Update failed: {}", err_msg))
+                            RichText::new("Couldn't install the update right now — try again later.")
                                 .size(12.0)
                                 .color(Theme::DANGER),
                         );
@@ -520,11 +1043,7 @@ impl PhonixApp {
                                 .fill(Color32::TRANSPARENT)
                                 .rounding(egui::Rounding::same(4.0)),
                             ).clicked() {
-                                self.update_dismissed = true;
-                                // Persist so this version isn't shown again on restart
-                                let mut cfg = Config::load();
-                                cfg.update_dismissed_version = version.clone();
-                                let _ = cfg.save();
+                                self.dismiss_update(&version);
                             }
                             if ui.add(
                                 egui::Button::new(
@@ -567,11 +1086,7 @@ impl PhonixApp {
                                 )
                                 .clicked()
                             {
-                                self.update_dismissed = true;
-                                // Persist so this version isn't shown again on restart
-                                let mut cfg = Config::load();
-                                cfg.update_dismissed_version = version.clone();
-                                let _ = cfg.save();
+                                self.dismiss_update(&version);
                             }
 
                             if !download_url.is_empty() {
@@ -628,7 +1143,7 @@ impl PhonixApp {
             .fill(header_bg)
             .inner_margin(egui::Margin::symmetric(16.0, 12.0))
             .rounding(egui::Rounding::same(10.0))
-            .stroke(egui::Stroke::new(0.5, Theme::BORDER))
+            .stroke(egui::Stroke::new(0.5_f32, Theme::BORDER))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     // Animated status indicator
@@ -692,13 +1207,16 @@ impl PhonixApp {
                     Color32::TRANSPARENT
                 })
                 .stroke(if is_active {
-                    egui::Stroke::new(1.0, Color32::from_rgba_premultiplied(100, 140, 255, 90))
+                    egui::Stroke::new(1.0_f32, Color32::from_rgba_premultiplied(100, 140, 255, 90))
                 } else {
                     egui::Stroke::NONE
                 })
                 .rounding(egui::Rounding::same(6.0));
 
                 if ui.add(btn).clicked() {
+                    if tab == Tab::Settings && self.active_tab != Tab::Settings {
+                        self.trigger_device_refresh(ui.ctx());
+                    }
                     self.active_tab = tab;
                 }
             }
@@ -707,10 +1225,33 @@ impl PhonixApp {
 
     // ── History ───────────────────────────────────────────────────────────────
 
-    fn render_history(&mut self, ui: &mut egui::Ui) {
-        let entries = self.store.lock().unwrap().entries.clone();
+    fn refresh_history_cache(&mut self) {
+        let store = self.store.lock().unwrap();
+        let first_id = store.entries.first().map(|e| e.id.as_str());
+        let sig_matches = !self.history_dirty
+            && self.cached_store_sig.0 == store.entries.len()
+            && self.cached_store_sig.1.as_deref() == first_id;
+        if sig_matches {
+            return;
+        }
+        self.cached_store_sig = (store.entries.len(), first_id.map(str::to_owned));
+        self.cached_entries = store
+            .entries
+            .iter()
+            .map(|e| CachedHistoryEntry {
+                id: e.id.clone(),
+                text: e.text.clone(),
+                timestamp_label: e.timestamp.format("%b %d  %H:%M").to_string(),
+                preview: truncate(&e.text, 280),
+            })
+            .collect();
+        self.history_dirty = false;
+    }
 
-        if entries.is_empty() {
+    fn render_history(&mut self, ui: &mut egui::Ui) {
+        self.refresh_history_cache();
+
+        if self.cached_entries.is_empty() {
             ui.add_space(80.0);
             ui.vertical_centered(|ui| {
                 ui.label(
@@ -734,10 +1275,13 @@ impl PhonixApp {
             return;
         }
 
+        let total_entries = self.cached_entries.len();
+        let mut cleared = false;
+
         // Toolbar
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new(format!("{} recordings", entries.len()))
+                RichText::new(format!("{total_entries} recordings"))
                     .size(12.0)
                     .color(Theme::TEXT_SECONDARY),
             );
@@ -750,35 +1294,41 @@ impl PhonixApp {
                 .fill(Color32::TRANSPARENT)
                 .stroke(egui::Stroke::NONE);
                 if ui.add(clear_btn).clicked() {
-                    self.store.lock().unwrap().clear();
+                    self.clear_history_store();
+                    self.cached_entries.clear();
+                    self.cached_store_sig = (0, None);
+                    self.history_dirty = false;
+                    self.history_visible_limit = 50;
+                    cleared = true;
                 }
             });
         });
+        if cleared {
+            return;
+        }
         ui.add_space(6.0);
 
         let mut to_delete: Option<String> = None;
+        let total = self.cached_entries.len();
+        let visible_count = total.min(self.history_visible_limit);
+        let mut load_more = false;
 
         ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                for entry in &entries {
+                for entry in &self.cached_entries[..visible_count] {
                     egui::Frame::none()
                         .fill(Theme::BG_CARD)
                         .rounding(egui::Rounding::same(10.0))
-                        .stroke(egui::Stroke::new(0.5, Theme::BORDER))
+                        .stroke(egui::Stroke::new(0.5_f32, Theme::BORDER))
                         .inner_margin(egui::Margin::symmetric(14.0, 12.0))
                         .show(ui, |ui| {
                             // Header row: timestamp + action buttons
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    RichText::new(
-                                        entry
-                                            .timestamp
-                                            .format("%b %d  %H:%M")
-                                            .to_string(),
-                                    )
-                                    .size(11.5)
-                                    .color(Theme::TEXT_SECONDARY),
+                                    RichText::new(&entry.timestamp_label)
+                                        .size(11.5)
+                                        .color(Theme::TEXT_SECONDARY),
                                 );
                                 ui.with_layout(
                                     Layout::right_to_left(Align::Center),
@@ -805,7 +1355,7 @@ impl PhonixApp {
                                             // Trash can icon (bin outline)
                                             let c = rect.center();
                                             let p = ui.painter();
-                                            let s = egui::Stroke::new(1.4, color);
+                                            let s = egui::Stroke::new(1.4_f32, color);
                                             // Lid
                                             p.line_segment([c + egui::vec2(-5.0, -4.0), c + egui::vec2(5.0, -4.0)], s);
                                             // Handle
@@ -817,7 +1367,7 @@ impl PhonixApp {
                                             p.line_segment([c + egui::vec2(4.0, -3.0), c + egui::vec2(3.0, 6.0)], s);
                                             p.line_segment([c + egui::vec2(-3.0, 6.0), c + egui::vec2(3.0, 6.0)], s);
                                             // Inner lines
-                                            let thin = egui::Stroke::new(1.0, color);
+                                            let thin = egui::Stroke::new(1.0_f32, color);
                                             p.line_segment([c + egui::vec2(-1.0, -2.0), c + egui::vec2(-1.0, 4.5)], thin);
                                             p.line_segment([c + egui::vec2(1.0, -2.0), c + egui::vec2(1.0, 4.5)], thin);
                                             resp
@@ -868,19 +1418,45 @@ impl PhonixApp {
                             ui.add_space(6.0);
 
                             // Entry text
-                            let preview = truncate(&entry.text, 280);
                             ui.label(
-                                RichText::new(preview)
+                                RichText::new(&entry.preview)
                                     .size(13.5)
                                     .color(Color32::from_rgb(210, 210, 225)),
                             );
                         });
                     ui.add_space(6.0);
                 }
+
+                if total > visible_count {
+                    let remaining = total - visible_count;
+                    ui.vertical_centered(|ui| {
+                        let more_btn = egui::Button::new(
+                            RichText::new(format!("Show older ({remaining} remaining)"))
+                                .size(12.0)
+                                .color(Theme::ACCENT),
+                        )
+                        .fill(Theme::BG_CARD)
+                        .stroke(egui::Stroke::new(0.5_f32, Theme::BORDER_SUBTLE))
+                        .rounding(egui::Rounding::same(6.0));
+                        if ui.add(more_btn).clicked() {
+                            load_more = true;
+                        }
+                    });
+                    ui.add_space(6.0);
+                }
             });
 
+        if load_more {
+            self.history_visible_limit = self.history_visible_limit.saturating_add(50);
+        }
+
         if let Some(id) = to_delete {
-            self.store.lock().unwrap().remove(&id);
+            self.remove_history_entry(&id);
+            self.cached_entries.retain(|e| e.id != id);
+            self.cached_store_sig = (
+                self.cached_entries.len(),
+                self.cached_entries.first().map(|e| e.id.clone()),
+            );
         }
     }
 
@@ -975,7 +1551,7 @@ impl PhonixApp {
         egui::Frame::none()
             .fill(Theme::BG_INPUT)
             .rounding(egui::Rounding::same(8.0))
-            .stroke(egui::Stroke::new(0.5, Theme::BORDER))
+            .stroke(egui::Stroke::new(0.5_f32, Theme::BORDER))
             .inner_margin(egui::Margin::same(12.0))
             .show(ui, |ui| {
                 ScrollArea::vertical()
@@ -1014,7 +1590,7 @@ impl PhonixApp {
             egui::Frame::none()
                 .fill(Theme::BG_CARD)
                 .rounding(egui::Rounding::same(10.0))
-                .stroke(egui::Stroke::new(0.5, Theme::BORDER))
+                .stroke(egui::Stroke::new(0.5_f32, Theme::BORDER))
                 .inner_margin(egui::Margin::symmetric(16.0, 14.0))
                 .show(ui, |ui| {
                     ui.label(
@@ -1055,9 +1631,9 @@ impl PhonixApp {
                                             )
                                             .fill(if selected { Theme::ACCENT } else { Color32::TRANSPARENT })
                                             .stroke(if selected {
-                                                egui::Stroke::new(1.0, Theme::ACCENT)
+                                                egui::Stroke::new(1.0_f32, Theme::ACCENT)
                                             } else {
-                                                egui::Stroke::new(0.5, Theme::BORDER_SUBTLE)
+                                                egui::Stroke::new(0.5_f32, Theme::BORDER_SUBTLE)
                                             })
                                             .rounding(egui::Rounding::same(6.0));
                                             if ui.add(btn).clicked() {
@@ -1111,7 +1687,7 @@ impl PhonixApp {
                                                 .color(Theme::TEXT_SECONDARY),
                                         )
                                         .fill(Color32::TRANSPARENT)
-                                        .stroke(egui::Stroke::new(0.5, Theme::BORDER_SUBTLE))
+                                        .stroke(egui::Stroke::new(0.5_f32, Theme::BORDER_SUBTLE))
                                         .rounding(egui::Rounding::same(6.0));
                                         if ui.add(record_btn).clicked() {
                                             self.listening_for_key = true;
@@ -1135,46 +1711,70 @@ impl PhonixApp {
                                     .color(Theme::TEXT_SECONDARY),
                             );
                             ui.vertical(|ui| {
-                                // Refresh device list every 3 seconds
-                                if self.devices_refreshed.elapsed().as_secs() >= 3 {
-                                    self.input_devices = crate::audio::list_input_devices();
-                                    self.devices_refreshed = Instant::now();
+                                // Refresh device list off-thread every 10 seconds while Settings is open
+                                if self
+                                    .devices_refreshed
+                                    .map(|t| t.elapsed().as_secs() >= 10)
+                                    .unwrap_or(true)
+                                {
+                                    self.trigger_device_refresh(ui.ctx());
                                 }
+                                let refreshing = self.devices_refresh_in_flight.load(Ordering::Relaxed);
                                 let device_missing = !self.config.microphone.is_empty()
+                                    && self.devices_refreshed.is_some()
                                     && !self.input_devices.iter().any(|(n, _)| n == &self.config.microphone);
                                 let current_label = if self.config.microphone.is_empty() {
-                                    let default_name = self.input_devices.iter()
-                                        .find(|(_, is_default)| *is_default)
-                                        .map(|(name, _)| name.as_str())
-                                        .unwrap_or("no device found");
-                                    format!("System default ({default_name})")
+                                    if self.devices_refreshed.is_none() && self.input_devices.is_empty() {
+                                        "Detecting microphones...".to_string()
+                                    } else {
+                                        let default_name = self.input_devices.iter()
+                                            .find(|(_, is_default)| *is_default)
+                                            .map(|(name, _)| name.as_str())
+                                            .unwrap_or("no device found");
+                                        format!("System default ({default_name})")
+                                    }
                                 } else if device_missing {
                                     format!("{} (disconnected)", self.config.microphone)
                                 } else {
                                     self.config.microphone.clone()
                                 };
-                                ui.add_enabled_ui(!self.is_recording, |ui| {
-                                egui::ComboBox::from_id_source("mic_select")
-                                    .selected_text(RichText::new(&current_label).size(12.0))
-                                    .width(ui.available_width() - 8.0)
-                                    .show_ui(ui, |ui| {
-                                        // "System default" option
-                                        let default_name = self.input_devices.iter()
-                                            .find(|(_, is_default)| *is_default)
-                                            .map(|(name, _)| name.as_str())
-                                            .unwrap_or("None");
-                                        let label = format!("System default ({default_name})");
-                                        if ui.selectable_value(&mut self.config.microphone, String::new(), &label).changed() {
-                                            let _ = self.cmd_tx.try_send(PipelineCmd::SwitchMic(String::new()));
-                                        }
-                                        // Each detected device
-                                        for (name, _) in &self.input_devices {
-                                            if ui.selectable_value(&mut self.config.microphone, name.clone(), name).changed() {
-                                                let _ = self.cmd_tx.try_send(PipelineCmd::SwitchMic(name.clone()));
+                                ui.horizontal(|ui| {
+                                    let combo_width = (ui.available_width() - 72.0).max(120.0);
+                                    ui.add_enabled_ui(!self.is_recording, |ui| {
+                                    egui::ComboBox::from_id_source("mic_select")
+                                        .selected_text(RichText::new(&current_label).size(12.0))
+                                        .width(combo_width)
+                                        .show_ui(ui, |ui| {
+                                            // "System default" option
+                                            let default_name = self.input_devices.iter()
+                                                .find(|(_, is_default)| *is_default)
+                                                .map(|(name, _)| name.as_str())
+                                                .unwrap_or("None");
+                                            let label = format!("System default ({default_name})");
+                                            if ui.selectable_value(&mut self.config.microphone, String::new(), &label).changed() {
+                                                let _ = self.cmd_tx.try_send(PipelineCmd::SwitchMic(String::new()));
                                             }
-                                        }
-                                    });
-                                }); // add_enabled_ui
+                                            // Each detected device
+                                            for (name, _) in &self.input_devices {
+                                                if ui.selectable_value(&mut self.config.microphone, name.clone(), name).changed() {
+                                                    let _ = self.cmd_tx.try_send(PipelineCmd::SwitchMic(name.clone()));
+                                                }
+                                            }
+                                        });
+                                    }); // add_enabled_ui
+                                    let refresh_label = if refreshing { "..." } else { "Refresh" };
+                                    let refresh_btn = egui::Button::new(
+                                        RichText::new(refresh_label)
+                                            .size(11.5)
+                                            .color(Theme::TEXT_SECONDARY),
+                                    )
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(egui::Stroke::new(0.5_f32, Theme::BORDER_SUBTLE))
+                                    .rounding(egui::Rounding::same(6.0));
+                                    if ui.add_enabled(!refreshing, refresh_btn).clicked() {
+                                        self.trigger_device_refresh(ui.ctx());
+                                    }
+                                });
                             });
                             ui.end_row();
 
@@ -1201,9 +1801,9 @@ impl PhonixApp {
                                     )
                                     .fill(if selected { Theme::ACCENT } else { Color32::TRANSPARENT })
                                     .stroke(if selected {
-                                        egui::Stroke::new(1.0, Theme::ACCENT)
+                                        egui::Stroke::new(1.0_f32, Theme::ACCENT)
                                     } else {
-                                        egui::Stroke::new(0.5, Theme::BORDER_SUBTLE)
+                                        egui::Stroke::new(0.5_f32, Theme::BORDER_SUBTLE)
                                     })
                                     .rounding(egui::Rounding::same(6.0));
                                     if ui.add(btn).clicked() {
@@ -1231,7 +1831,7 @@ impl PhonixApp {
             egui::Frame::none()
                 .fill(Theme::BG_CARD)
                 .rounding(egui::Rounding::same(10.0))
-                .stroke(egui::Stroke::new(0.5, Theme::BORDER))
+                .stroke(egui::Stroke::new(0.5_f32, Theme::BORDER))
                 .inner_margin(egui::Margin::symmetric(16.0, 14.0))
                 .show(ui, |ui| {
                     ui.label(
@@ -1271,9 +1871,9 @@ impl PhonixApp {
                                         Color32::TRANSPARENT
                                     })
                                     .stroke(if selected {
-                                        egui::Stroke::new(1.0, Theme::ACCENT)
+                                        egui::Stroke::new(1.0_f32, Theme::ACCENT)
                                     } else {
-                                        egui::Stroke::new(0.5, Theme::BORDER_SUBTLE)
+                                        egui::Stroke::new(0.5_f32, Theme::BORDER_SUBTLE)
                                     })
                                     .rounding(egui::Rounding::same(6.0));
                                     if ui.add(btn).clicked() {
@@ -1337,9 +1937,9 @@ impl PhonixApp {
                                         )
                                         .fill(if selected { Theme::ACCENT } else { Color32::TRANSPARENT })
                                         .stroke(if selected {
-                                            egui::Stroke::new(1.0, Theme::ACCENT)
+                                            egui::Stroke::new(1.0_f32, Theme::ACCENT)
                                         } else {
-                                            egui::Stroke::new(0.5, Theme::BORDER_SUBTLE)
+                                            egui::Stroke::new(0.5_f32, Theme::BORDER_SUBTLE)
                                         })
                                         .rounding(egui::Rounding::same(6.0));
                                         if ui.add(btn).clicked() {
@@ -1425,7 +2025,7 @@ impl PhonixApp {
             egui::Frame::none()
                 .fill(Theme::BG_CARD)
                 .rounding(egui::Rounding::same(10.0))
-                .stroke(egui::Stroke::new(0.5, Theme::BORDER))
+                .stroke(egui::Stroke::new(0.5_f32, Theme::BORDER))
                 .inner_margin(egui::Margin::symmetric(16.0, 14.0))
                 .show(ui, |ui| {
                     ui.label(
@@ -1480,9 +2080,9 @@ impl PhonixApp {
                                         Color32::TRANSPARENT
                                     })
                                     .stroke(if selected {
-                                        egui::Stroke::new(1.0, Theme::ACCENT)
+                                        egui::Stroke::new(1.0_f32, Theme::ACCENT)
                                     } else {
-                                        egui::Stroke::new(0.5, Theme::BORDER_SUBTLE)
+                                        egui::Stroke::new(0.5_f32, Theme::BORDER_SUBTLE)
                                     })
                                     .rounding(egui::Rounding::same(6.0));
                                     if ui.add(btn).clicked() {
@@ -1602,7 +2202,14 @@ impl PhonixApp {
 
                 if ui.add(save_btn).clicked() {
                     match self.config.save() {
-                        Ok(_) => self.settings_saved_flash = Some(Instant::now()),
+                        Ok(_) => {
+                            self.settings_saved_flash = Some(Instant::now());
+                            self.sync_shared_config(&self.config);
+                            let using_managed_local = self.config.whisper_provider
+                                == crate::config::WhisperProvider::Local
+                                && self.config.whisper_url_override.trim().is_empty();
+                            self.apply_local_server_transition(using_managed_local);
+                        }
                         Err(e) => self.status = format!("Save failed: {e}"),
                     }
                     self.flags.lock().unwrap().auto_paste = self.config.auto_paste;
@@ -1620,13 +2227,17 @@ impl PhonixApp {
                 }
             });
 
+            let using_managed_local = self.config.whisper_provider
+                == crate::config::WhisperProvider::Local
+                && self.config.whisper_url_override.trim().is_empty();
             let leaving_local = self.startup_whisper_provider
                 == crate::config::WhisperProvider::Local
-                && self.config.whisper_provider != crate::config::WhisperProvider::Local;
-            let entering_or_changing_local = self.config.whisper_provider
-                == crate::config::WhisperProvider::Local
+                && !using_managed_local
+                && !self.local_server_stopped;
+            let entering_or_changing_local = using_managed_local
                 && (self.startup_whisper_provider != crate::config::WhisperProvider::Local
-                    || self.config.local_model_size != self.startup_local_model_size);
+                    || self.config.local_model_size != self.startup_local_model_size
+                    || self.local_server_stopped);
             let local_changed = leaving_local || entering_or_changing_local;
 
             if self.config.record_key != self.startup_record_key || local_changed {
@@ -1635,7 +2246,7 @@ impl PhonixApp {
                     "⚠ Record key and local Whisper changes take effect after restarting Phonix."
                         .to_string()
                 } else if leaving_local {
-                    "⚠ Whisper provider switched away from Local. Save and restart Phonix to stop the local server."
+                    "⚠ Whisper provider switched away from Local. Save to stop the local GPU server."
                         .to_string()
                 } else if entering_or_changing_local {
                     "⚠ Local Whisper provider/model changed. Save and restart Phonix to start/reload the local GPU server."
@@ -1660,11 +2271,13 @@ impl PhonixApp {
     fn set_tray_recording(&self, recording: bool) {
         if let Some(ref tray) = self.tray {
             let icon = if recording {
-                crate::make_tray_icon_rgb(255, 70, 70) // red
+                self.tray_rec_icon.as_ref()
             } else {
-                crate::make_tray_icon_rgb(100, 180, 255) // blue
+                self.tray_idle_icon.as_ref()
             };
-            let _ = tray.set_icon(Some(icon));
+            if let Some(icon) = icon {
+                let _ = tray.set_icon(Some(icon.clone()));
+            }
         }
     }
 }
@@ -1725,6 +2338,360 @@ fn truncate(s: &str, max: usize) -> String {
     } else {
         let cut = s.floor_char_boundary(max);
         format!("{}…", &s[..cut])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Entry;
+
+    fn make_headless_app(store: Arc<Mutex<Store>>, config: Config) -> PhonixApp {
+        let (event_tx, _event_rx) = crossbeam_channel::bounded(8);
+        let (cmd_tx, _cmd_rx) = crossbeam_channel::bounded(8);
+        let startup_record_key = config.record_key.clone();
+        let startup_whisper_provider = config.whisper_provider.clone();
+        let startup_local_model_size = config.local_model_size.clone();
+        let initial_status = format!(
+            "Ready - hold {} to dictate",
+            hotkey::format_hotkey_display(&config.record_key)
+        );
+        PhonixApp {
+            store,
+            store_writer: Arc::new(Mutex::new(None)),
+            shutdown_quiesce: Arc::new(Mutex::new(None)),
+            config,
+            flags: Arc::new(Mutex::new(SharedFlags {
+                long_dictate_active: false,
+                auto_paste: true,
+                paste_in_progress: false,
+            })),
+            shared_config: None,
+            status: initial_status,
+            is_recording: false,
+            active_tab: Tab::History,
+            long_dictate_text: String::new(),
+            copy_flash: None,
+            settings_saved_flash: None,
+            cached_entries: Vec::new(),
+            cached_store_sig: (0, None),
+            history_dirty: true,
+            history_visible_limit: 50,
+            ui_inbox: Arc::new(Mutex::new(UiEventInbox::default())),
+            event_tx,
+            cmd_tx,
+            tray: None,
+            tray_idle_icon: None,
+            tray_rec_icon: None,
+            last_tray_recording: false,
+            whisper_server: None,
+            local_server_state: None,
+            active_local_jobs: None,
+            stop_local_when_idle: None,
+            local_server_stopped: false,
+            startup_record_key,
+            startup_whisper_provider,
+            startup_local_model_size,
+            focus_long_dictate_text: false,
+            listening_for_key: false,
+            pending_combo: None,
+            input_devices: vec![("Test Mic".into(), true)],
+            devices_refreshed: Some(Instant::now()),
+            devices_pending: Arc::new(Mutex::new(None)),
+            devices_refresh_in_flight: Arc::new(AtomicBool::new(false)),
+            update_info: None,
+            update_dismissed: false,
+            update_downloading: false,
+            update_installer_path: None,
+            update_error: None,
+            force_quit: false,
+            tray_open_requested: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[test]
+    fn test_ui_inbox_preserves_update_and_long_dictate_across_1000_normal_events() {
+        let mut inbox = UiEventInbox::default();
+
+        inbox.push(AppEvent::UpdateAvailable {
+            version: "1.6.0".into(),
+            url: "https://example.com/release".into(),
+            download_url: "https://example.com/phonix.exe".into(),
+        });
+        inbox.push(AppEvent::UpdateDownloaded {
+            installer_path: "C:\\tmp\\phonix.exe".into(),
+        });
+        inbox.push(AppEvent::Transcribed {
+            text: "first paragraph".into(),
+            for_long_dictate: true,
+        });
+
+        // Flood with 1000 normal auto-paste transcriptions, 1000 errors, and high-frequency status churn
+        for i in 0..1000 {
+            inbox.push(AppEvent::RecordingStarted);
+            inbox.push(AppEvent::StatusUpdate(format!("status-{i}")));
+            inbox.push(AppEvent::RecordingStopped);
+            inbox.push(AppEvent::Transcribed {
+                text: format!("auto-paste-{i}"),
+                for_long_dictate: false,
+            });
+            inbox.push(AppEvent::Error(format!("transient-err-{i}")));
+        }
+
+        // Another Long Dictate append after the flood
+        inbox.push(AppEvent::Transcribed {
+            text: "second paragraph".into(),
+            for_long_dictate: true,
+        });
+
+        assert_eq!(inbox.general_events.len(), MAX_GENERAL_ONE_SHOT_EVENTS);
+        assert!(matches!(
+            inbox.latest_update,
+            Some(AppEvent::UpdateDownloaded { ref installer_path }) if installer_path == "C:\\tmp\\phonix.exe"
+        ));
+        assert_eq!(inbox.long_dictate_texts.len(), 2);
+        assert_eq!(inbox.long_dictate_texts[0], "first paragraph");
+        assert_eq!(inbox.long_dictate_texts[1], "second paragraph");
+        assert_eq!(inbox.is_recording, Some(false));
+        assert!(!inbox.status_after_oneshot);
+        assert!(inbox.last_oneshot_was_long_dictate);
+
+        // Drain into PhonixApp and verify all preserved state lands cleanly
+        let mut app = make_headless_app(Arc::new(Mutex::new(Store::default())), Config::default());
+        *app.ui_inbox.lock().unwrap() = inbox;
+        app.drain_inbox();
+
+        assert_eq!(
+            app.update_info.as_ref().map(|(v, _, _)| v.as_str()),
+            Some("1.6.0")
+        );
+        assert_eq!(
+            app.update_installer_path.as_deref(),
+            Some("C:\\tmp\\phonix.exe")
+        );
+        assert_eq!(app.long_dictate_text, "first paragraph second paragraph");
+        assert!(app.active_tab == Tab::LongDictate);
+        assert!(app.status.starts_with("Ready - hold "));
+    }
+
+    #[test]
+    fn test_local_server_state_serialized_transitions() {
+        let mut cfg = Config::default();
+        cfg.whisper_provider = crate::config::WhisperProvider::Local;
+        let mut app = make_headless_app(Arc::new(Mutex::new(Store::default())), cfg);
+        app.whisper_server = Some(Arc::new(Mutex::new(crate::server::WhisperServer::new())));
+        let state = Arc::new(Mutex::new(LocalServerState::default()));
+        app.attach_local_server_state(Arc::clone(&state));
+
+        // 1. Active job in flight -> switching away arms stop_when_idle, does NOT mark stopped
+        state.lock().unwrap().active_jobs = 1;
+        app.apply_local_server_transition(false);
+        {
+            let st = state.lock().unwrap();
+            assert!(st.stop_when_idle);
+            assert!(!st.stopped);
+        }
+        assert!(app.local_server_stopped);
+
+        // 2. Switching BACK to managed Local before job finishes clears stop_when_idle cleanly
+        app.apply_local_server_transition(true);
+        {
+            let st = state.lock().unwrap();
+            assert!(!st.stop_when_idle);
+            assert!(!st.stopped);
+        }
+        assert!(!app.local_server_stopped);
+
+        // 3. Idle (active_jobs == 0) -> switching away marks stopped = true immediately
+        state.lock().unwrap().active_jobs = 0;
+        app.apply_local_server_transition(false);
+        {
+            let st = state.lock().unwrap();
+            assert!(!st.stop_when_idle);
+            assert!(st.stopped);
+        }
+        assert!(app.local_server_stopped);
+
+        // 4. Switching BACK after already stopped keeps local_server_stopped = true (restart required)
+        app.apply_local_server_transition(true);
+        {
+            let st = state.lock().unwrap();
+            assert!(st.stopped);
+        }
+        assert!(app.local_server_stopped);
+    }
+
+    #[test]
+    fn test_shutdown_quiesce_waits_for_active_history_job_then_flushes() {
+        let dir = std::env::temp_dir().join(format!(
+            "phonix-app-quiesce-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("history.json");
+
+        let writer = StoreWriter::with_path(path.clone());
+        let writer_slot = Arc::new(Mutex::new(Some(writer.clone())));
+        let shutting_down = Arc::new(AtomicBool::new(false));
+        let active_jobs = Arc::new(AtomicUsize::new(1));
+        let quiesce_slot = Arc::new(Mutex::new(Some((
+            Arc::clone(&shutting_down),
+            Arc::clone(&active_jobs),
+        ))));
+
+        let writer_bg = writer.clone();
+        let active_bg = Arc::clone(&active_jobs);
+        let shutdown_bg = Arc::clone(&shutting_down);
+        let producer = std::thread::spawn(move || {
+            // Wait briefly until shutdown is signaled, then finish submitting the in-flight entry.
+            while !shutdown_bg.load(Ordering::Acquire) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            let mut st = Store::default();
+            let (rev, json) = st
+                .push_snapshot_with_rev(Entry::new("in-flight final".into(), "raw".into()))
+                .unwrap();
+            writer_bg.submit(rev, json);
+            active_bg.fetch_sub(1, Ordering::AcqRel);
+        });
+
+        let flushed = quiesce_and_flush_store(&quiesce_slot, &writer_slot);
+        producer.join().unwrap();
+
+        assert!(shutting_down.load(Ordering::Acquire));
+        assert_eq!(active_jobs.load(Ordering::Acquire), 0);
+        assert!(flushed);
+
+        let loaded: Store =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(loaded.entries.len(), 1);
+        assert_eq!(loaded.entries[0].text, "in-flight final");
+
+        writer.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_headless_egui_clear_all_and_responsive_layouts_no_panic() {
+        let dir = std::env::temp_dir().join(format!(
+            "phonix-app-egui-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("history.json");
+
+        let mut initial_store = Store::default();
+        for i in 0..5 {
+            let text = if i == 0 {
+                "Long dictation entry ".repeat(25)
+            } else {
+                format!("Recording number {i}")
+            };
+            let _ = initial_store.push_snapshot_with_rev(Entry::new(text.clone(), text));
+        }
+        let store = Arc::new(Mutex::new(initial_store));
+        let writer = StoreWriter::with_path(path.clone());
+
+        let mut app = make_headless_app(Arc::clone(&store), Config::default());
+        app.attach_store_writer(writer.clone());
+        app.update_info = Some((
+            "1.6.0".into(),
+            "https://example.com".into(),
+            "https://example.com/setup.exe".into(),
+        ));
+
+        let ctx = egui::Context::default();
+        PhonixApp::setup_theme(&ctx);
+
+        let mut frame_time = 0.0_f64;
+        let mut run_frame = |app: &mut PhonixApp, size: Vec2, events: Vec<egui::Event>| {
+            frame_time += 0.05;
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                time: Some(frame_time),
+                events,
+                ..Default::default()
+            };
+            ctx.run(raw, |ctx| {
+                app.render_ui(ctx);
+            })
+        };
+
+        // Render all 3 tabs at both 500x660 (default) and 380x440 (minimum) with populated history.
+        for size in [Vec2::new(500.0, 660.0), Vec2::new(380.0, 440.0)] {
+            for tab in [Tab::History, Tab::LongDictate, Tab::Settings] {
+                app.active_tab = tab;
+                let _ = run_frame(&mut app, size, Vec::new());
+            }
+        }
+        assert_eq!(app.cached_entries.len(), 5);
+
+        // Settle History layout at 500x660, locate "Clear all", and click it through egui.
+        app.active_tab = Tab::History;
+        let _ = run_frame(&mut app, Vec2::new(500.0, 660.0), Vec::new());
+        let out = run_frame(&mut app, Vec2::new(500.0, 660.0), Vec::new());
+
+        fn find_text_center(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<egui::Pos2> {
+            fn walk(shape: &egui::epaint::Shape, needle: &str) -> Option<egui::Pos2> {
+                match shape {
+                    egui::epaint::Shape::Text(ts) if ts.galley.text() == needle => {
+                        Some(ts.galley.rect.translate(ts.pos.to_vec2()).center())
+                    }
+                    egui::epaint::Shape::Vec(children) => {
+                        children.iter().find_map(|c| walk(c, needle))
+                    }
+                    _ => None,
+                }
+            }
+            shapes.iter().find_map(|cs| walk(&cs.shape, needle))
+        }
+
+        let clear_pos = find_text_center(&out.shapes, "Clear all")
+            .expect("Clear all button should be rendered on populated History tab");
+        // Hover -> press -> release over the settled button center
+        let _ = run_frame(
+            &mut app,
+            Vec2::new(500.0, 660.0),
+            vec![egui::Event::PointerMoved(clear_pos)],
+        );
+        let _ = run_frame(
+            &mut app,
+            Vec2::new(500.0, 660.0),
+            vec![egui::Event::PointerButton {
+                pos: clear_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let _ = run_frame(
+            &mut app,
+            Vec2::new(500.0, 660.0),
+            vec![egui::Event::PointerButton {
+                pos: clear_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+
+        assert!(
+            store.lock().unwrap().entries.is_empty(),
+            "clicking Clear all in headless egui must clear Store"
+        );
+        assert!(app.cached_entries.is_empty());
+        assert!(writer.flush());
+        let disk_store: Store =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(disk_store.entries.is_empty());
+
+        for size in [Vec2::new(500.0, 660.0), Vec2::new(380.0, 440.0)] {
+            let _ = run_frame(&mut app, size, Vec::new());
+        }
+
+        writer.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

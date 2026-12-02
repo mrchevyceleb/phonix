@@ -14,7 +14,10 @@ pub fn check_for_updates(event_tx: Sender<AppEvent>) {
     std::thread::Builder::new()
         .name("phonix-update-check".into())
         .spawn(move || {
-            let rt = match tokio::runtime::Runtime::new() {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
                 Ok(rt) => rt,
                 Err(_) => return,
             };
@@ -97,7 +100,10 @@ pub fn download_update(download_url: String, event_tx: Sender<AppEvent>) {
     std::thread::Builder::new()
         .name("phonix-update-download".into())
         .spawn(move || {
-            let rt = match tokio::runtime::Runtime::new() {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
                 Ok(rt) => rt,
                 Err(e) => {
                     let _ = event_tx.try_send(AppEvent::UpdateFailed(e.to_string()));
