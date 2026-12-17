@@ -3,7 +3,7 @@ use hound::{SampleFormat, WavSpec, WavWriter};
 use reqwest::multipart;
 use std::io::Cursor;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -14,13 +14,30 @@ const WHISPER_RATE: u32 = 16_000;
 /// Maximum Retry-After delay we are willing to wait on local/custom endpoints.
 const MAX_RETRY_AFTER_MS: u64 = 2_500;
 /// Maximum Retry-After delay we are willing to wait on cloud Whisper 429s.
-const MAX_CLOUD_429_RETRY_AFTER_MS: u64 = 1_500;
-/// Per-attempt cloud Whisper timeout (primary and hedge).
-const CLOUD_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(4_500);
-/// Shared wall-clock deadline across encode + primary + hedge for cloud Whisper.
-const CLOUD_SHARED_DEADLINE: Duration = Duration::from_millis(6_000);
-/// Shared recovery budget for retrying failed background chunks during `ChunkSession::finalize`.
-const CHUNK_RECOVERY_BUDGET: Duration = Duration::from_millis(3_500);
+const MAX_CLOUD_429_RETRY_AFTER_MS: u64 = 2_500;
+/// Per-attempt cloud Whisper timeout (primary and hedge). Generous enough to ride out
+/// normal Groq latency spikes instead of abandoning a request that would have succeeded.
+const CLOUD_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(12_000);
+/// Shared wall-clock deadline across encode + primary + hedge + final retry for cloud
+/// Whisper clips up to 15s (longer single-shot clips scale up, see `cloud_deadline_for`).
+const CLOUD_SHARED_DEADLINE: Duration = Duration::from_millis(24_000);
+/// Upper bound for the scaled single-shot cloud deadline on long clips.
+const MAX_CLOUD_SHARED_DEADLINE: Duration = Duration::from_millis(60_000);
+/// Shared recovery budget for retrying failed background chunks and the tail during
+/// `ChunkSession::finalize`.
+const CHUNK_RECOVERY_BUDGET: Duration = Duration::from_millis(16_000);
+/// Minimum remaining deadline required to launch one final fresh-socket attempt after
+/// both the primary and hedge requests failed.
+const FINAL_RETRY_MIN_REMAINING: Duration = Duration::from_millis(2_500);
+/// Brief pause before that final attempt so a momentary upstream blip can clear.
+const FINAL_RETRY_BACKOFF: Duration = Duration::from_millis(400);
+/// Deadline for each background chunk. Strictly below the 12s chunk cadence so the
+/// worker always keeps up with real time and can never build a backlog.
+const CHUNK_BG_DEADLINE: Duration = Duration::from_millis(10_000);
+/// Deadline for the post-release tail of a chunked session.
+const CHUNK_TAIL_DEADLINE: Duration = Duration::from_millis(12_000);
+/// Longest `finalize` waits for the background worker's in-flight chunk.
+const CHUNK_FINALIZE_WORKER_WAIT: Duration = Duration::from_millis(12_000);
 /// Pre-boundary acoustic overlap (ms) prepended to chunks > 0 and non-silent tails.
 const CHUNK_OVERLAP_MS: usize = 300;
 /// Minimum interval between `HEAD` pre-warm probes to the same cloud origin.
@@ -120,22 +137,23 @@ impl ClientPair for reqwest::Client {
 
 /// Build an HTTP/1.1 rustls pooled client tuned for low-latency cloud APIs.
 /// Empirically faster than HTTP/2 on live Groq Whisper uploads (3s: 237ms vs 377ms,
-/// 30s: 696ms vs 1045ms — avoids Cloudflare H2 receive-window flow-control RTTs)
-/// while keeping warm keep-alive connections across 25s–125s idle gaps.
+/// 30s: 696ms vs 1045ms: avoids Cloudflare H2 receive-window flow-control RTTs).
+/// Idle sockets expire after 25s so a connection the server or a NAT silently dropped
+/// is never reused; `prewarm_cloud` reopens one while the user speaks.
 fn build_http1_client() -> reqwest::Client {
     reqwest::Client::builder()
         .http1_only()
         .tcp_nodelay(true)
         .tcp_keepalive(Some(Duration::from_secs(15)))
-        .pool_idle_timeout(Some(Duration::from_secs(120)))
+        .pool_idle_timeout(Some(Duration::from_secs(25)))
         .pool_max_idle_per_host(4)
-        .connect_timeout(Duration::from_millis(2500))
+        .connect_timeout(Duration::from_millis(4000))
         .timeout(Duration::from_secs(60))
         .build()
         .expect("http1 client")
 }
 
-/// Build the primary shared cloud HTTP client (rustls + HTTP/1.1 + keep-alive + 120s idle pool).
+/// Build the primary shared cloud HTTP client (rustls + HTTP/1.1 + keep-alive + 25s idle pool).
 pub fn build_http_client() -> reqwest::Client {
     build_http1_client()
 }
@@ -147,7 +165,7 @@ pub fn build_hedge_http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .http1_only()
         .tcp_nodelay(true)
-        .connect_timeout(Duration::from_millis(2500))
+        .connect_timeout(Duration::from_millis(4000))
         .pool_max_idle_per_host(0)
         .timeout(Duration::from_secs(60))
         .build()
@@ -361,7 +379,7 @@ struct EncodedAudio {
 /// Run silence trimming, downsampling, and WAV/IMA-ADPCM encoding on Tokio's blocking
 /// thread pool so CPU work never blocks the async network reactor.
 async fn encode_audio_off_reactor(
-    samples: Vec<f32>,
+    samples: Arc<[f32]>,
     sample_rate: u32,
     use_adpcm: bool,
 ) -> Result<EncodedAudio> {
@@ -394,7 +412,7 @@ async fn encode_audio_off_reactor(
 /// client if Attempt 1 exceeds the hedge threshold (or immediately on stale-socket/5xx
 /// failure) so tail spikes are cut well below 2.0s.
 pub async fn transcribe<C, F>(
-    samples: Vec<f32>,
+    samples: impl Into<Arc<[f32]>>,
     sample_rate: u32,
     config: &Config,
     clients: &C,
@@ -409,7 +427,7 @@ where
 
 /// Same as `transcribe`, with an optional Whisper `prompt` for seamless chunked continuity.
 pub async fn transcribe_with_prompt<C, F>(
-    samples: Vec<f32>,
+    samples: impl Into<Arc<[f32]>>,
     sample_rate: u32,
     config: &Config,
     clients: &C,
@@ -420,8 +438,10 @@ where
     C: ClientPair,
     F: Fn(&str),
 {
+    let samples: Arc<[f32]> = samples.into();
+    let clip_secs = samples.len() as f32 / sample_rate.max(1) as f32;
     let t_release = Instant::now();
-    let deadline = t_release + CLOUD_SHARED_DEADLINE;
+    let deadline = t_release + cloud_deadline_for(clip_secs);
     transcribe_with_prompt_budget(
         samples,
         sample_rate,
@@ -430,26 +450,42 @@ where
         prompt,
         t_release,
         deadline,
+        true,
         on_retry,
     )
     .await
 }
 
+/// Per-attempt cloud timeout for a total budget: half the budget (so the hedge and a
+/// final retry still fit), never below `CLOUD_ATTEMPT_TIMEOUT`, never above the budget.
+fn cloud_attempt_timeout(total_budget: Duration) -> Duration {
+    (total_budget / 2).max(CLOUD_ATTEMPT_TIMEOUT).min(total_budget)
+}
+
+/// Shared cloud deadline for a single-shot clip: 24s up to 15s of audio, then +400ms
+/// per extra second (longer uploads + inference), capped at 60s.
+fn cloud_deadline_for(clip_secs: f32) -> Duration {
+    let extra_ms = ((clip_secs - 15.0).max(0.0) * 400.0) as u64;
+    (CLOUD_SHARED_DEADLINE + Duration::from_millis(extra_ms)).min(MAX_CLOUD_SHARED_DEADLINE)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn transcribe_with_prompt_budget<C, F>(
-    samples: Vec<f32>,
+    samples: impl Into<Arc<[f32]>>,
     sample_rate: u32,
     config: &Config,
     clients: &C,
     prompt: Option<&str>,
     t_release: Instant,
     cloud_deadline: Instant,
+    allow_final_retry: bool,
     on_retry: F,
 ) -> Result<TranscribeResult>
 where
     C: ClientPair,
     F: Fn(&str),
 {
+    let samples: Arc<[f32]> = samples.into();
     if samples.is_empty() {
         return Ok(TranscribeResult {
             text: String::new(),
@@ -492,7 +528,7 @@ where
             encode_audio_off_reactor(samples, sample_rate, use_adpcm),
         )
         .await
-        .map_err(|_| anyhow::anyhow!("Whisper request exceeded 6s shared deadline during encode"))??
+        .map_err(|_| anyhow::anyhow!("Whisper request exceeded shared deadline during encode"))??
     };
     let payload_bytes = encoded.wav.len();
     let trimmed_secs = encoded.trimmed_secs;
@@ -534,7 +570,7 @@ where
                 if let Some(ra_ms) = first_err.retry_after_ms {
                     if ra_ms > MAX_RETRY_AFTER_MS {
                         anyhow::bail!(
-                            "Rate limited — wait {}s ({})",
+                            "Rate limited - wait {}s ({})",
                             ra_ms.saturating_add(999) / 1000,
                             first_err.message
                         );
@@ -580,19 +616,21 @@ where
         }
     } else {
         // Cloud Whisper: speculative hedged request aligned to release-time wall-clock `t_release`,
-        // with shared 6000ms deadline, 4500ms per-attempt timeout, and 429 backoff coordination.
+        // bounded by `cloud_deadline` with a budget-scaled per-attempt timeout and 429 backoff.
         let primary = clients.primary_client();
         let hedge = clients.hedge_client();
         let encode_elapsed_ms = t_release.elapsed().as_millis() as u64;
-        let base_hedge_ms: u64 = if trimmed_secs <= 15.0 { 750 } else { 950 };
+        let base_hedge_ms: u64 = if trimmed_secs <= 15.0 { 1_500 } else { 2_000 };
         let hedge_after = Duration::from_millis(
             base_hedge_ms.saturating_sub(encode_elapsed_ms).max(150),
         );
 
         let rem = cloud_deadline.saturating_duration_since(Instant::now());
         if rem < Duration::from_millis(100) {
-            anyhow::bail!("Whisper request exceeded 6s deadline before send");
+            anyhow::bail!("Whisper request exceeded deadline before send");
         }
+        let attempt_timeout =
+            cloud_attempt_timeout(cloud_deadline.saturating_duration_since(t_release));
 
         let (text, retried, hedged) = tokio::time::timeout_at(
             tokio::time::Instant::from_std(cloud_deadline),
@@ -605,14 +643,15 @@ where
                 &api_key,
                 prompt,
                 hedge_after,
-                CLOUD_ATTEMPT_TIMEOUT,
-                CLOUD_ATTEMPT_TIMEOUT,
+                attempt_timeout,
+                attempt_timeout,
                 cloud_deadline,
+                allow_final_retry,
                 &on_retry,
             ),
         )
         .await
-        .map_err(|_| anyhow::anyhow!("Whisper request exceeded 6s shared deadline"))??;
+        .map_err(|_| anyhow::anyhow!("Whisper request exceeded shared deadline"))??;
 
         Ok(TranscribeResult {
             text,
@@ -681,7 +720,7 @@ where
         }
         Some(ra_ms) => {
             anyhow::bail!(
-                "Rate limited — wait {}s ({})",
+                "Rate limited - wait {}s ({})",
                 ra_ms.saturating_add(999) / 1000,
                 err.message
             );
@@ -705,6 +744,7 @@ async fn post_audio_hedged_cloud<F>(
     first_timeout: Duration,
     hedge_timeout: Duration,
     deadline: Instant,
+    allow_final_retry: bool,
     on_retry: &F,
 ) -> Result<(String, bool, bool)>
 where
@@ -769,6 +809,16 @@ where
     enum HedgedPhaseOutcome {
         Done(Result<(String, bool, bool)>),
         RateLimited(PostError),
+        /// Primary and hedge both failed with retryable non-429 errors.
+        BothFailed { err: PostError, hedged: bool },
+    }
+
+    fn after_second_failure(err: PostError, hedged: bool) -> HedgedPhaseOutcome {
+        if err.retryable {
+            HedgedPhaseOutcome::BothFailed { err, hedged }
+        } else {
+            HedgedPhaseOutcome::Done(Err(anyhow::anyhow!("{}", err.message)))
+        }
     }
 
     // Scope owns both `primary_fut` and `hedge_fut` so the losing future (and its upload socket)
@@ -816,12 +866,11 @@ where
                             .await
                             {
                                 Ok(text) => HedgedPhaseOutcome::Done(Ok((text, true, false))),
-                                Err(err2) => {
-                                    if err2.status_code == Some(429) {
-                                        record_whisper_429_backoff(err2.retry_after_ms);
-                                    }
+                                Err(err2) if err2.status_code == Some(429) => {
+                                    record_whisper_429_backoff(err2.retry_after_ms);
                                     HedgedPhaseOutcome::Done(Err(anyhow::anyhow!("{}", err2.message)))
                                 }
+                                Err(err2) => after_second_failure(err2, false),
                             }
                         }
                     }
@@ -840,7 +889,7 @@ where
                         }
                     }
                 } else {
-                    on_retry("slow response — hedging on fresh connection");
+                    on_retry("slow response - hedging on fresh connection");
                     let mut hedge_fut = Box::pin(post_audio(
                         hedge,
                         url,
@@ -874,9 +923,7 @@ where
                                         Err(err2) if err2.status_code == Some(429) => {
                                             HedgedPhaseOutcome::RateLimited(err2)
                                         }
-                                        Err(err2) => {
-                                            HedgedPhaseOutcome::Done(Err(anyhow::anyhow!("{}", err2.message)))
-                                        }
+                                        Err(err2) => after_second_failure(err2, true),
                                     }
                                 }
                             }
@@ -903,9 +950,7 @@ where
                                         Err(err1) if err1.status_code == Some(429) => {
                                             HedgedPhaseOutcome::RateLimited(err1)
                                         }
-                                        Err(err1) => {
-                                            HedgedPhaseOutcome::Done(Err(anyhow::anyhow!("{}", err1.message)))
-                                        }
+                                        Err(err1) => after_second_failure(err1, true),
                                     }
                                 }
                             }
@@ -932,6 +977,32 @@ where
                 on_retry,
             )
             .await
+        }
+        HedgedPhaseOutcome::BothFailed { err, hedged } => {
+            // Both futures (and their sockets) were dropped with the scope above, so this
+            // final attempt runs alone on a brand-new connection after a brief backoff.
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if !allow_final_retry
+                || is_whisper_backoff_active()
+                || rem < FINAL_RETRY_MIN_REMAINING + FINAL_RETRY_BACKOFF
+            {
+                anyhow::bail!("{}", err.message);
+            }
+            tokio::time::sleep(FINAL_RETRY_BACKOFF).await;
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem < FINAL_RETRY_MIN_REMAINING || is_whisper_backoff_active() {
+                anyhow::bail!("{}", err.message);
+            }
+            on_retry(&err.message);
+            match post_audio(hedge, url, wav, model, api_key, prompt, hedge_timeout.min(rem)).await {
+                Ok(text) => Ok((text, true, hedged)),
+                Err(err3) => {
+                    if err3.status_code == Some(429) {
+                        record_whisper_429_backoff(err3.retry_after_ms);
+                    }
+                    anyhow::bail!("{}", err3.message)
+                }
+            }
         }
     }
 }
@@ -1134,12 +1205,16 @@ impl ChunkSession {
                 let mut outcomes = Vec::new();
                 while let Some(job) = rx.recv().await {
                     let prompt_arg = (!prompt_tail.is_empty()).then_some(prompt_tail.as_str());
-                    let res = transcribe_with_prompt(
+                    let now = Instant::now();
+                    let res = transcribe_with_prompt_budget(
                         job.samples,
                         sr_worker,
                         &cfg_worker,
                         &clients_worker,
                         prompt_arg,
+                        now,
+                        now + CHUNK_BG_DEADLINE,
+                        false,
                         |_| {},
                     )
                     .await;
@@ -1181,26 +1256,31 @@ impl ChunkSession {
     /// - If 0 chunks were dispatched, runs normal single-shot `transcribe()` with shared release-time budget.
     /// - If >= 1 chunks were dispatched, transcribes any non-silent tail (`>= 100ms`, with 300ms
     ///   pre-boundary overlap) IN PARALLEL with awaiting the background chunk worker (`tokio::join!`),
-    ///   recovers failed chunks within a bounded 3500ms budget, deduplicates overlap boundary words,
-    ///   and preserves completed chunks even if a tail or single chunk recovery fails.
-    pub async fn finalize<F>(mut self, all_samples: Vec<f32>, on_retry: F) -> Result<TranscribeResult>
+    ///   recovers failed chunks AND a fast-failing tail within the shared recovery budget,
+    ///   deduplicates overlap boundary words, and preserves completed chunks if any span still
+    ///   cannot be recovered. Total post-release wait never exceeds `CLOUD_SHARED_DEADLINE`;
+    ///   a stuck worker aborts with `Err` so the caller can fall back or save the audio.
+    pub async fn finalize<F>(
+        mut self,
+        all_samples: impl Into<Arc<[f32]>>,
+        on_retry: F,
+    ) -> Result<TranscribeResult>
     where
         F: Fn(&str),
     {
-        let t_post_release = Instant::now();
+        let all_samples: Arc<[f32]> = all_samples.into();
         if self.chunks_dispatched == 0 {
-            return transcribe_with_prompt_budget(
+            return transcribe_with_prompt(
                 all_samples,
                 self.sample_rate,
                 &self.config,
                 &self.clients,
                 None,
-                t_post_release,
-                t_post_release + CLOUD_SHARED_DEADLINE,
                 on_retry,
             )
             .await;
         }
+        let t_post_release = Instant::now();
 
         // Close job channel so the background worker exits as soon as its in-flight chunk finishes.
         drop(self.job_tx.take());
@@ -1213,49 +1293,60 @@ impl ChunkSession {
         let cfg = &self.config;
         let clients = &self.clients;
 
+        // Ok(None) = worker panicked; Err = worker still busy after the bounded wait.
         let worker_fut = async move {
-            match worker_handle {
-                Some(h) => h.await.ok(),
-                None => Some(Vec::new()),
+            let Some(mut handle) = worker_handle else {
+                return Ok(Some(Vec::new()));
+            };
+            match tokio::time::timeout(CHUNK_FINALIZE_WORKER_WAIT, &mut handle).await {
+                Ok(joined) => Ok(joined.ok()),
+                Err(_) => {
+                    handle.abort();
+                    Err(anyhow::anyhow!("Whisper chunk worker timed out"))
+                }
             }
         };
         let tail_fut = async {
-            match tail_span {
-                Some(t) => {
-                    let res = transcribe_with_prompt_budget(
-                        t.samples,
-                        sr,
-                        cfg,
-                        clients,
-                        None,
-                        t_post_release,
-                        t_post_release + CLOUD_SHARED_DEADLINE,
-                        &on_retry,
-                    )
-                    .await;
-                    Some(ChunkOutcome {
-                        chunk_idx: tail_chunk_idx,
-                        start_sample: t.start_sample,
-                        audio_start: t.audio_start,
-                        end_sample: t.end_sample,
-                        has_leading_overlap: t.has_leading_overlap,
-                        result: res,
-                    })
-                }
-                None => None,
-            }
+            let t = tail_span?;
+            let tail_started = Instant::now();
+            let res = transcribe_with_prompt_budget(
+                t.samples,
+                sr,
+                cfg,
+                clients,
+                None,
+                t_post_release,
+                t_post_release + CHUNK_TAIL_DEADLINE,
+                false,
+                &on_retry,
+            )
+            .await;
+            // A tail that already burned its whole primary + hedge budget is not re-requested.
+            let exhausted =
+                res.is_err() && tail_started.elapsed() >= Duration::from_millis(9_500);
+            let outcome = ChunkOutcome {
+                chunk_idx: tail_chunk_idx,
+                start_sample: t.start_sample,
+                audio_start: t.audio_start,
+                end_sample: t.end_sample,
+                has_leading_overlap: t.has_leading_overlap,
+                result: res,
+            };
+            Some((outcome, exhausted))
         };
 
-        let (worker_outcomes, tail_outcome) = tokio::join!(worker_fut, tail_fut);
+        let (worker_res, tail) = tokio::join!(worker_fut, tail_fut);
 
-        let Some(outcomes) = worker_outcomes else {
-            // Worker panicked unexpectedly — recover cleanly via full single-shot transcription.
-            return transcribe(all_samples, sr, cfg, clients, on_retry).await;
+        let Some(outcomes) = worker_res? else {
+            // Worker panicked unexpectedly: recover via full single-shot transcription.
+            return transcribe(Arc::clone(&all_samples), sr, cfg, clients, on_retry).await;
         };
+        let tail_exhausted = tail.as_ref().is_some_and(|(_, exhausted)| *exhausted);
 
         assemble_chunk_outcomes(
             outcomes,
-            tail_outcome,
+            tail.map(|(outcome, _)| outcome),
+            tail_exhausted,
             &all_samples,
             sr,
             cfg,
@@ -1267,10 +1358,58 @@ impl ChunkSession {
     }
 }
 
+/// Re-transcribe a failed span (background chunk or tail) straight from `all_samples`
+/// within the shared `recovery_deadline`, using the completed preceding text as prompt.
+/// Returns the original error when the span is unavailable or the budget is exhausted.
+#[allow(clippy::too_many_arguments)]
+async fn recover_failed_span<F>(
+    span: std::ops::Range<usize>,
+    err: anyhow::Error,
+    all_samples: &[f32],
+    sr: u32,
+    cfg: &Config,
+    clients: &CloudClients,
+    prompt_tail: &str,
+    recovery_deadline: Instant,
+    on_retry: &F,
+) -> Result<TranscribeResult>
+where
+    F: Fn(&str),
+{
+    let start = span.start.min(all_samples.len());
+    let end = span.end.min(all_samples.len());
+    let rem = recovery_deadline.saturating_duration_since(Instant::now());
+    if end <= start || rem < Duration::from_millis(250) {
+        eprintln!("[phonix/whisper] Span recovery skipped (preserving completed chunks): {err}");
+        return Err(err);
+    }
+    let prompt_arg = (!prompt_tail.is_empty()).then_some(prompt_tail);
+    transcribe_with_prompt_budget(
+        &all_samples[start..end],
+        sr,
+        cfg,
+        clients,
+        prompt_arg,
+        Instant::now(),
+        recovery_deadline,
+        false,
+        on_retry,
+    )
+    .await
+    .inspect_err(|e| {
+        eprintln!("[phonix/whisper] Span recovery failed (preserving completed chunks): {e}");
+    })
+}
+
+/// Join background chunk outcomes and the tail (in order) into one transcript.
+/// Failed spans are recovered once via `recover_failed_span` (except a tail that already
+/// exhausted its full budget); anything still missing sets `partial_warning` while every
+/// completed span is preserved. Recovery never runs past `t_post_release + CLOUD_SHARED_DEADLINE`.
 #[allow(clippy::too_many_arguments)]
 async fn assemble_chunk_outcomes<F>(
     outcomes: Vec<ChunkOutcome>,
     tail_outcome: Option<ChunkOutcome>,
+    tail_exhausted: bool,
     all_samples: &[f32],
     sr: u32,
     cfg: &Config,
@@ -1290,12 +1429,41 @@ where
     let mut prompt_tail = String::new();
     let mut last_text_span: Option<(usize, usize)> = None;
     let mut first_err: Option<anyhow::Error> = None;
+    let mut tail_encode_ms: u64 = 0;
 
-    let recovery_deadline = Instant::now() + CHUNK_RECOVERY_BUDGET;
+    let recovery_deadline =
+        (Instant::now() + CHUNK_RECOVERY_BUDGET).min(t_post_release + CLOUD_SHARED_DEADLINE);
+    let n_chunks = outcomes.len();
 
-    for outcome in outcomes {
-        match outcome.result {
+    for (i, outcome) in outcomes.into_iter().chain(tail_outcome).enumerate() {
+        let result = match outcome.result {
+            Ok(tr) => Ok(tr),
+            Err(err) if i >= n_chunks && tail_exhausted => {
+                eprintln!("[phonix/whisper] Tail exhausted its budget; not re-requesting: {err}");
+                Err(err)
+            }
+            Err(err) => recover_failed_span(
+                outcome.audio_start..outcome.end_sample,
+                err,
+                all_samples,
+                sr,
+                cfg,
+                clients,
+                &prompt_tail,
+                recovery_deadline,
+                on_retry,
+            )
+            .await
+            .map(|mut tr| {
+                tr.retried = true;
+                tr
+            }),
+        };
+        match result {
             Ok(tr) => {
+                if i >= n_chunks {
+                    tail_encode_ms = tr.encode_ms;
+                }
                 total_bytes += tr.payload_bytes;
                 total_trimmed_secs += tr.trimmed_secs;
                 any_retried |= tr.retried;
@@ -1314,92 +1482,7 @@ where
                     last_text_span = Some((outcome.chunk_idx, outcome.end_sample));
                 }
             }
-            Err(chunk_err) => {
-                // Recover the failed span directly from `all_samples` within the shared 3500ms budget.
-                let span_start = outcome.audio_start.min(all_samples.len());
-                let span_end = outcome.end_sample.min(all_samples.len());
-                let rem = recovery_deadline.saturating_duration_since(Instant::now());
-                if span_end > span_start && rem >= Duration::from_millis(250) {
-                    let prompt_arg = (!prompt_tail.is_empty()).then_some(prompt_tail.as_str());
-                    let now = Instant::now();
-                    match transcribe_with_prompt_budget(
-                        all_samples[span_start..span_end].to_vec(),
-                        sr,
-                        cfg,
-                        clients,
-                        prompt_arg,
-                        now,
-                        recovery_deadline,
-                        on_retry,
-                    )
-                    .await
-                    {
-                        Ok(recovered) => {
-                            total_bytes += recovered.payload_bytes;
-                            total_trimmed_secs += recovered.trimmed_secs;
-                            any_retried = true;
-                            any_hedged |= recovered.hedged;
-                            chunks_used += 1;
-                            if !recovered.text.is_empty() {
-                                combined_text = join_chunk_text(
-                                    &combined_text,
-                                    &recovered.text,
-                                    last_text_span,
-                                    outcome.chunk_idx,
-                                    outcome.start_sample,
-                                    outcome.has_leading_overlap,
-                                );
-                                prompt_tail = tail_prompt(&combined_text, 140);
-                                last_text_span = Some((outcome.chunk_idx, outcome.end_sample));
-                            }
-                        }
-                        Err(e) => {
-                            eprintln!(
-                                "[phonix/whisper] Chunk recovery failed (preserving completed chunks): {e}"
-                            );
-                            any_retried = true;
-                            if first_err.is_none() {
-                                first_err = Some(e);
-                            }
-                        }
-                    }
-                } else {
-                    eprintln!(
-                        "[phonix/whisper] Chunk recovery skipped/budget exhausted (preserving completed chunks): {chunk_err}"
-                    );
-                    if first_err.is_none() {
-                        first_err = Some(chunk_err);
-                    }
-                }
-            }
-        }
-    }
-
-    let mut tail_encode_ms: u64 = 0;
-    if let Some(tail_chunk) = tail_outcome {
-        match tail_chunk.result {
-            Ok(tr) => {
-                tail_encode_ms = tr.encode_ms;
-                total_bytes += tr.payload_bytes;
-                total_trimmed_secs += tr.trimmed_secs;
-                any_retried |= tr.retried;
-                any_hedged |= tr.hedged;
-                chunks_used += 1;
-                if !tr.text.is_empty() {
-                    combined_text = join_chunk_text(
-                        &combined_text,
-                        &tr.text,
-                        last_text_span,
-                        tail_chunk.chunk_idx,
-                        tail_chunk.start_sample,
-                        tail_chunk.has_leading_overlap,
-                    );
-                }
-            }
             Err(e) => {
-                eprintln!(
-                    "[phonix/whisper] Tail transcription failed (preserving completed chunks): {e}"
-                );
                 if first_err.is_none() {
                     first_err = Some(e);
                 }
@@ -1414,11 +1497,9 @@ where
         }
     }
 
-    let partial_warning = if first_err.is_some() {
-        Some("Partial transcript \u{2014} some audio could not be transcribed".into())
-    } else {
-        None
-    };
+    let partial_warning = first_err
+        .is_some()
+        .then(|| "Partial transcript - some audio could not be transcribed".to_string());
 
     Ok(TranscribeResult {
         text: combined_text,
@@ -1711,6 +1792,15 @@ pub(crate) fn parse_retry_after_ms(header: &str) -> Option<u64> {
     None
 }
 
+/// Human-readable duration for error strings: "12s" for whole seconds, "4.5s" otherwise.
+fn format_secs(d: Duration) -> String {
+    if d.subsec_millis() == 0 {
+        format!("{}s", d.as_secs())
+    } else {
+        format!("{:.1}s", d.as_secs_f32())
+    }
+}
+
 async fn post_audio(
     client: &reqwest::Client,
     url: &str,
@@ -1750,7 +1840,7 @@ async fn post_audio(
 
     let resp = req.send().await.map_err(|e| {
         let msg = if e.is_timeout() {
-            format!("Whisper request timed out after {}s", timeout.as_secs())
+            format!("Whisper request timed out after {}", format_secs(timeout))
         } else if e.is_connect() {
             format!("Could not connect to Whisper API ({url}): {e}")
         } else {
@@ -1883,6 +1973,11 @@ fn downsample(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
         out.push(sum / (end - start) as f32);
     }
     out
+}
+
+/// Downsample to Whisper's 16 kHz (no-op at or below it) for compact on-disk storage.
+pub(crate) fn downsample_for_storage(samples: &[f32], from_rate: u32) -> (Vec<f32>, u32) {
+    (downsample(samples, from_rate, WHISPER_RATE), from_rate.min(WHISPER_RATE))
 }
 
 /// Encode mono f32 samples as uncompressed 16-bit PCM WAV in memory.
@@ -2311,6 +2406,7 @@ mod tests {
             let post_gap = assemble_chunk_outcomes(
                 vec![c0, c1_failed, c2],
                 None,
+                false,
                 &[],
                 16000,
                 &cfg,
@@ -2323,7 +2419,7 @@ mod tests {
             assert_eq!(post_gap.text, "Release today. No. No. Release today and monitor.");
             assert_eq!(
                 post_gap.partial_warning.as_deref(),
-                Some("Partial transcript \u{2014} some audio could not be transcribed")
+                Some("Partial transcript - some audio could not be transcribed")
             );
 
             // (b) Non-overlapping contiguous chunks (`has_leading_overlap: false`) MUST join
@@ -2347,6 +2443,7 @@ mod tests {
             let non_overlapping = assemble_chunk_outcomes(
                 vec![no_ov_0, no_ov_1],
                 None,
+                false,
                 &[],
                 16000,
                 &cfg,
@@ -2391,6 +2488,7 @@ mod tests {
             let contiguous = assemble_chunk_outcomes(
                 vec![ov_0, ov_1],
                 Some(ov_tail),
+                false,
                 &[],
                 16000,
                 &cfg,
@@ -2473,6 +2571,7 @@ mod tests {
             let res = assemble_chunk_outcomes(
                 vec![chunk0],
                 tail_err,
+                false,
                 &[],
                 16000,
                 &cfg,
@@ -2486,7 +2585,7 @@ mod tests {
             assert_eq!(res.chunks_used, 1);
             assert_eq!(
                 res.partial_warning.as_deref(),
-                Some("Partial transcript \u{2014} some audio could not be transcribed")
+                Some("Partial transcript - some audio could not be transcribed")
             );
 
             // When ZERO text was transcribed across all spans and an error occurred -> Err
@@ -2500,6 +2599,7 @@ mod tests {
                     has_leading_overlap: false,
                     result: Err(anyhow::anyhow!("all spans failed")),
                 }),
+                false,
                 &[],
                 16000,
                 &cfg,
@@ -2590,6 +2690,7 @@ mod tests {
                 Duration::from_secs(3),
                 Duration::from_secs(3),
                 deadline,
+                true,
                 &|_| {},
             )
             .await
@@ -2634,6 +2735,7 @@ mod tests {
                 None,
                 expired,
                 expired,
+                true,
                 |_| {},
             )
             .await;
@@ -2712,6 +2814,7 @@ mod tests {
                 Duration::from_secs(2),
                 Duration::from_secs(2),
                 deadline,
+                true,
                 &|_| {},
             )
             .await
@@ -2729,6 +2832,233 @@ mod tests {
                 1,
                 "expected exactly 1 request during 429 backoff (zero hedge amplification)"
             );
+        });
+    }
+
+    /// Minimal HTTP mock: serves `responses` in order, one per connection, draining each
+    /// request (until 150ms idle) before replying. Returns its address and a hit counter;
+    /// the server task simply dies with the test runtime.
+    async fn spawn_mock_server(
+        responses: Vec<(&'static str, &'static str)>,
+    ) -> (std::net::SocketAddr, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_server = std::sync::Arc::clone(&hits);
+        tokio::spawn(async move {
+            for (status, body) in responses {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_server.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0u8; 64 * 1024];
+                while let Ok(Ok(n)) =
+                    tokio::time::timeout(Duration::from_millis(150), sock.read(&mut buf)).await
+                {
+                    if n == 0 {
+                        break;
+                    }
+                }
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        (addr, hits)
+    }
+
+    fn ok_chunk(text: &str, end_sample: usize) -> ChunkOutcome {
+        ChunkOutcome {
+            chunk_idx: 0,
+            start_sample: 0,
+            audio_start: 0,
+            end_sample,
+            has_leading_overlap: false,
+            result: Ok(TranscribeResult {
+                text: text.into(),
+                encode_ms: 5,
+                http_ms: 300,
+                payload_bytes: 1000,
+                retried: false,
+                hedged: false,
+                chunks_used: 1,
+                trimmed_secs: 12.0,
+                partial_warning: None,
+            }),
+        }
+    }
+
+    fn failed_span(chunk_idx: usize, start_sample: usize, end_sample: usize) -> ChunkOutcome {
+        ChunkOutcome {
+            chunk_idx,
+            start_sample,
+            audio_start: start_sample - 4800,
+            end_sample,
+            has_leading_overlap: true,
+            result: Err(anyhow::anyhow!("Whisper request timed out after 12s")),
+        }
+    }
+
+    fn tone_16k(secs: usize) -> Vec<f32> {
+        (0..16_000 * secs)
+            .map(|i| 0.1 * (2.0 * std::f32::consts::PI * 220.0 * i as f32 / 16_000.0).sin())
+            .collect()
+    }
+
+    #[test]
+    fn test_attempt_timeout_scaling_and_chunk_pacing_invariant() {
+        let secs = |s: u64| Duration::from_secs(s);
+        assert_eq!(cloud_attempt_timeout(secs(10)), secs(10));
+        assert_eq!(cloud_attempt_timeout(secs(24)), secs(12));
+        assert_eq!(cloud_attempt_timeout(secs(42)), secs(21));
+        assert_eq!(cloud_attempt_timeout(secs(60)), secs(30));
+        // Background chunks must finish faster than the 12s chunk cadence (no backlog).
+        assert!(CHUNK_BG_DEADLINE < secs(12));
+        assert_eq!(cloud_deadline_for(60.0), secs(42));
+        assert_eq!(cloud_deadline_for(600.0), MAX_CLOUD_SHARED_DEADLINE);
+    }
+
+    #[test]
+    fn test_hedged_dual_failure_runs_final_fresh_retry() {
+        let _backoff_guard = BACKOFF_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            WHISPER_BACKOFF_UNTIL_MS.store(0, Ordering::Release);
+            let clients = CloudClients::new();
+            let run = |addr: std::net::SocketAddr, allow_final_retry: bool| {
+                let clients = clients.clone();
+                async move {
+                    let retries = std::cell::Cell::new(0);
+                    let url = format!("http://{addr}/audio/transcriptions");
+                    let res = post_audio_hedged_cloud(
+                        &clients.primary,
+                        &clients.hedge,
+                        &url,
+                        b"RIFF",
+                        "whisper-large-v3-turbo",
+                        "",
+                        None,
+                        Duration::from_secs(2),
+                        Duration::from_secs(3),
+                        Duration::from_secs(3),
+                        Instant::now() + Duration::from_secs(8),
+                        allow_final_retry,
+                        &|_| retries.set(retries.get() + 1),
+                    )
+                    .await;
+                    (res, retries.get())
+                }
+            };
+            let responses = vec![
+                ("503 Service Unavailable", "busy"),
+                ("503 Service Unavailable", "busy"),
+                ("200 OK", "third time lucky"),
+            ];
+
+            let (addr, hits) = spawn_mock_server(responses.clone()).await;
+            let (res, retries) = run(addr, true).await;
+            let (text, retried, _) =
+                res.expect("final fresh-socket retry should recover after primary + hedge 503s");
+            assert_eq!(text, "third time lucky");
+            assert!(retried);
+            assert_eq!(retries, 2, "one hedge retry + one final retry");
+            assert_eq!(hits.load(Ordering::SeqCst), 3);
+
+            // Chunk/tail callers disable the final retry: exactly 2 requests, then Err.
+            let (addr, hits) = spawn_mock_server(responses).await;
+            let (res, _) = run(addr, false).await;
+            assert!(res.is_err());
+            assert_eq!(hits.load(Ordering::SeqCst), 2);
+        });
+    }
+
+    #[test]
+    fn test_failed_tail_recovery_respects_exhausted_flag() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let (addr, hits) = spawn_mock_server(vec![("200 OK", "and this tail made it.")]).await;
+            let mut cfg = Config::default();
+            cfg.whisper_url_override = format!("http://{addr}");
+            let clients = CloudClients::new();
+            let sr = 16_000usize;
+            let all_samples = tone_16k(14);
+            let assemble = |tail_exhausted: bool| {
+                assemble_chunk_outcomes(
+                    vec![ok_chunk("The first twelve seconds landed.", sr * 12)],
+                    Some(failed_span(1, sr * 12, sr * 14)),
+                    tail_exhausted,
+                    &all_samples,
+                    sr as u32,
+                    &cfg,
+                    &clients,
+                    Instant::now(),
+                    &|_| {},
+                )
+            };
+
+            // Tail already burned its whole budget: no re-request, completed chunk preserved.
+            let res = assemble(true).await.expect("completed chunk must be preserved");
+            assert_eq!(hits.load(Ordering::SeqCst), 0);
+            assert_eq!(res.text, "The first twelve seconds landed.");
+            assert!(res.partial_warning.is_some());
+
+            // Fast tail failure (503/reset): recovered from `all_samples` with prompt context.
+            let res = assemble(false).await.expect("tail recovery should succeed");
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+            assert_eq!(res.text, "The first twelve seconds landed. and this tail made it.");
+            assert!(res.retried);
+            assert_eq!(res.chunks_used, 2);
+            assert!(res.partial_warning.is_none());
+        });
+    }
+
+    #[test]
+    fn test_chunk_recovery_capped_by_post_release_deadline() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let (addr, hits) = spawn_mock_server(vec![("200 OK", "too late")]).await;
+            let mut cfg = Config::default();
+            cfg.whisper_url_override = format!("http://{addr}");
+            let sr = 16_000usize;
+            let all_samples = tone_16k(26);
+            let released_long_ago = Instant::now()
+                .checked_sub(CLOUD_SHARED_DEADLINE)
+                .expect("monotonic clock should allow subtraction");
+
+            let t0 = Instant::now();
+            let res = assemble_chunk_outcomes(
+                vec![ok_chunk("Chunk zero survived.", sr * 12), failed_span(1, sr * 12, sr * 24)],
+                None,
+                false,
+                &all_samples,
+                sr as u32,
+                &cfg,
+                &CloudClients::new(),
+                released_long_ago,
+                &|_| {},
+            )
+            .await
+            .expect("completed chunk must be preserved");
+
+            assert!(t0.elapsed() < Duration::from_millis(200), "recovery must be skipped");
+            assert_eq!(hits.load(Ordering::SeqCst), 0);
+            assert_eq!(res.text, "Chunk zero survived.");
+            assert!(res.partial_warning.is_some());
         });
     }
 

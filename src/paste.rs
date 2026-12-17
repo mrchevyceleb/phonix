@@ -5,6 +5,8 @@ use std::time::Duration;
 /// Typed result of a paste attempt so the UI never misreports a clipboard write
 /// failure as "Copied to clipboard".
 pub enum PasteOutcome {
+    /// Only Windows and macOS can inject keystrokes; other targets always copy.
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     Pasted,
     /// Could not safely inject into the target window, so the dictation was
     /// verified-written to the clipboard for manual paste.
@@ -13,9 +15,9 @@ pub enum PasteOutcome {
 
 pub fn manual_paste_pill() -> &'static str {
     if cfg!(target_os = "macos") {
-        "Copied — press Cmd+V"
+        "Copied - press Cmd+V"
     } else {
-        "Copied — press Ctrl+V"
+        "Copied - press Ctrl+V"
     }
 }
 
@@ -42,6 +44,12 @@ fn clipboard_owner() -> &'static Mutex<ClipboardOwnerState> {
 /// Paste text into the window that was focused when recording started.
 pub fn paste(text: &str, target_hwnd: u64) -> Result<PasteOutcome> {
     type_text(text, target_hwnd)
+}
+
+/// Put `text` on the clipboard for the user to paste manually, with the same retries
+/// and owner coordination as paste so a pending restore can never clobber it.
+pub fn copy_text(text: &str) -> Result<()> {
+    write_clipboard_owned(text, false).map(|_| ())
 }
 
 /// Write `text` to the clipboard with retries so transient lock contention
@@ -100,6 +108,7 @@ fn write_clipboard_owned(text: &str, preserve_for_restore: bool) -> Result<(u64,
 
 /// Cancel any pending clipboard restoration so the current dictation remains on
 /// the clipboard for the user to paste manually.
+#[cfg(any(windows, target_os = "macos"))]
 fn keep_current_clipboard() {
     let mut owner = clipboard_owner().lock().unwrap();
     owner.original = None;
@@ -108,6 +117,7 @@ fn keep_current_clipboard() {
 
 /// Restore previous clipboard contents asynchronously after 450ms, ONLY if no
 /// newer paste occurred AND the OS clipboard sequence counter is untouched.
+#[cfg(any(windows, target_os = "macos"))]
 fn schedule_clipboard_restore(my_gen: u64, expected_seq: u64) {
     std::thread::spawn(move || {
         use arboard::Clipboard;
@@ -447,7 +457,11 @@ fn clipboard_change_count() -> u64 {
     0
 }
 
+/// No keystroke injection on this platform: hand the text over via the clipboard.
 #[cfg(not(any(windows, target_os = "macos")))]
-fn type_text(_text: &str, _target_hwnd: u64) -> Result<PasteOutcome> {
-    Ok(PasteOutcome::Pasted)
+fn type_text(text: &str, _target_hwnd: u64) -> Result<PasteOutcome> {
+    write_clipboard_owned(text, false)?;
+    Ok(PasteOutcome::CopiedToClipboard(
+        "Auto-paste is not supported on this platform".into(),
+    ))
 }
