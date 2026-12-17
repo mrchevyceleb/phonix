@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -10,6 +10,7 @@ use crate::store::{Store, StoreWriter};
 use crate::config::Config;
 use crate::config::{SoundPreset, LocalModelSize};
 use crate::hotkey;
+use crate::recovery::{FailedRecording, RecoveryQueue};
 
 // ── Theme ─────────────────────────────────────────────────────────────────────
 
@@ -30,6 +31,8 @@ impl Theme {
     const ACCENT:         Color32 = Color32::from_rgb(100, 140, 255);
     const SUCCESS:        Color32 = Color32::from_rgb(80, 200, 120);
     const DANGER:         Color32 = Color32::from_rgb(255, 80, 80);
+    const AMBER:          Color32 = Color32::from_rgb(255, 190, 60);
+    const SOFT_RED:       Color32 = Color32::from_rgb(255, 120, 120);
 }
 
 // ── Events flowing FROM pipeline TO UI ────────────────────────────────────────
@@ -43,6 +46,10 @@ pub enum AppEvent {
     UpdateAvailable { version: String, url: String, download_url: String },
     UpdateDownloaded { installer_path: String },
     UpdateFailed(String),
+    /// Recovery queue changed on disk; `Some(id)` offers that newly saved recording in the header.
+    RecoveryUpdated(Option<String>),
+    RetrySucceeded { id: String, text: String, for_long_dictate: bool, copied_to_clipboard: bool },
+    RetryFailed { id: String, error: String },
 }
 
 // -- Commands flowing FROM UI TO pipeline -------------------------------------
@@ -52,6 +59,12 @@ pub enum PipelineCmd {
     StopRecording,
     /// Switch the input device. Empty string = system default.
     SwitchMic(String),
+    /// Re-transcribe a saved failed/partial recording from the recovery queue.
+    RetryFailed { id: String },
+    /// Delete a saved recording (and its audio) from the recovery queue.
+    DismissFailed { id: String },
+    /// Hide any non-recording overlay pill (e.g. switching away from a loading local server).
+    ClearIdleOverlay,
 }
 
 //── Shared state pipeline needs to read from UI ───────────────────────────────
@@ -89,33 +102,50 @@ pub struct LocalServerState {
 ///   and `Error` notifications.
 const MAX_GENERAL_ONE_SHOT_EVENTS: usize = 256;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum LastOneshot {
+    #[default]
+    General,
+    LongDictate,
+    Retry,
+}
+
 #[derive(Default)]
 struct UiEventInbox {
     is_recording: Option<bool>,
     latest_status: Option<String>,
     /// True when `latest_status` was written AFTER the latest status-bearing
-    /// event (`Transcribed` / `Error`) so `update()` applies status in order.
+    /// event (`Transcribed` / `Error` / `Retry*`) so `update()` applies status in order.
     status_after_oneshot: bool,
-    /// True when the latest status-bearing one-shot event was a Long Dictate
-    /// `Transcribed` rather than a general event, preserving exact status order.
-    last_oneshot_was_long_dictate: bool,
+    /// Which one-shot queue received the latest status-bearing event so `drain_inbox`
+    /// runs it last and preserves exact final status order.
+    last_oneshot: LastOneshot,
     /// Dedicated update-availability metadata so a subsequent `UpdateDownloaded`
     /// or `UpdateFailed` before the next paint never loses `update_info`.
     pending_update_available: Option<(String, String, String)>,
     /// Dedicated latest update event (`UpdateAvailable` / `UpdateDownloaded` /
-    /// `UpdateFailed`) — NEVER evicted by transcriptions or errors.
+    /// `UpdateFailed`) - NEVER evicted by transcriptions or errors.
     latest_update: Option<AppEvent>,
-    /// Dedicated Long Dictate append queue — NEVER evicted until consumed.
+    /// Dedicated Long Dictate append queue - NEVER evicted until consumed.
     long_dictate_texts: VecDeque<String>,
     /// Bounded general queue (cap 256) for normal auto-paste `Transcribed`
     /// (`for_long_dictate: false`) and `Error(String)`.
     general_events: VecDeque<AppEvent>,
+    /// Coalesced "recovery queue changed" flag.
+    recovery_updated: bool,
+    /// Latest header Retry target update from this batch:
+    /// `Some(Some(id))` offers `id`, `Some(None)` clears it, `None` leaves it alone.
+    header_retry_update: Option<Option<String>>,
+    /// Dedicated `RetrySucceeded` / `RetryFailed` queue: NEVER evicted, so the UI
+    /// always learns when a retry finishes (clears its "Retrying..." state).
+    retry_results: VecDeque<AppEvent>,
 }
 
 impl UiEventInbox {
     fn push(&mut self, event: AppEvent) {
         match event {
             AppEvent::RecordingStarted => {
+                self.header_retry_update = Some(None);
                 self.is_recording = Some(true);
                 self.latest_status = Some("Recording...".into());
                 self.status_after_oneshot = true;
@@ -133,21 +163,25 @@ impl UiEventInbox {
                 text,
                 for_long_dictate: true,
             } => {
+                self.header_retry_update = Some(None);
                 self.long_dictate_texts.push_back(text);
                 self.status_after_oneshot = false;
-                self.last_oneshot_was_long_dictate = true;
+                self.last_oneshot = LastOneshot::LongDictate;
             }
             ev @ (AppEvent::Transcribed {
                 for_long_dictate: false,
                 ..
             }
             | AppEvent::Error(_)) => {
+                if matches!(ev, AppEvent::Transcribed { .. }) {
+                    self.header_retry_update = Some(None);
+                }
                 if self.general_events.len() >= MAX_GENERAL_ONE_SHOT_EVENTS {
                     self.general_events.pop_front();
                 }
                 self.general_events.push_back(ev);
                 self.status_after_oneshot = false;
-                self.last_oneshot_was_long_dictate = false;
+                self.last_oneshot = LastOneshot::General;
             }
             AppEvent::UpdateAvailable {
                 version,
@@ -164,6 +198,28 @@ impl UiEventInbox {
             }
             ev @ (AppEvent::UpdateDownloaded { .. } | AppEvent::UpdateFailed(_)) => {
                 self.latest_update = Some(ev);
+            }
+            AppEvent::RecoveryUpdated(saved_id) => {
+                self.recovery_updated = true;
+                if let Some(id) = saved_id {
+                    self.header_retry_update = Some(Some(id));
+                }
+            }
+            ev @ (AppEvent::RetrySucceeded { .. } | AppEvent::RetryFailed { .. }) => {
+                match &ev {
+                    AppEvent::RetrySucceeded { id, .. } => {
+                        if matches!(&self.header_retry_update, Some(Some(cur)) if cur == id) {
+                            self.header_retry_update = Some(None);
+                        }
+                    }
+                    AppEvent::RetryFailed { id, .. } => {
+                        self.header_retry_update = Some(Some(id.clone()));
+                    }
+                    _ => {}
+                }
+                self.retry_results.push_back(ev);
+                self.status_after_oneshot = false;
+                self.last_oneshot = LastOneshot::Retry;
             }
         }
     }
@@ -233,6 +289,18 @@ pub struct PhonixApp {
     history_dirty: bool,
     history_visible_limit: usize,
 
+    // Saved failed/partial recordings (on-disk queue + per-frame cache)
+    recovery: Arc<Mutex<RecoveryQueue>>,
+    cached_recovery: Vec<FailedRecording>,
+    recovery_dirty: bool,
+    retrying_ids: HashSet<String>,
+    /// Saved recording offered by the header Retry button (a fresh failure only).
+    header_retry_id: Option<String>,
+    /// Managed local Whisper answers health checks (primary or standby fallback).
+    local_server_ready: Option<Arc<AtomicBool>>,
+    /// Hotkeys may start recording (false only while a primary local server loads).
+    hotkey_ready: Option<Arc<AtomicBool>>,
+
     // Split event inbox populated by `phonix-ui-waker`
     ui_inbox: Arc<Mutex<UiEventInbox>>,
     // Sender clone so UI can trigger background tasks (e.g. update downloads)
@@ -255,7 +323,7 @@ pub struct PhonixApp {
 
     // Track startup settings that require restart to take effect
     startup_record_key: String,
-    startup_whisper_provider: crate::config::WhisperProvider,
+    startup_needs_managed_local: bool,
     startup_local_model_size: LocalModelSize,
 
     // Request focus on the Long Dictate text area after clicking Start
@@ -422,7 +490,7 @@ impl PhonixApp {
         }
 
         let startup_record_key = config.record_key.clone();
-        let startup_whisper_provider = config.whisper_provider.clone();
+        let startup_needs_managed_local = config.needs_managed_local_server();
         let startup_local_model_size = config.local_model_size.clone();
         let initial_status = format!("Ready - hold {} to dictate", hotkey::format_hotkey_display(&config.record_key));
         let mut app = Self {
@@ -442,6 +510,13 @@ impl PhonixApp {
             cached_store_sig: (0, None),
             history_dirty: true,
             history_visible_limit: 50,
+            recovery: Arc::new(Mutex::new(RecoveryQueue::empty())),
+            cached_recovery: Vec::new(),
+            recovery_dirty: true,
+            retrying_ids: HashSet::new(),
+            header_retry_id: None,
+            local_server_ready: None,
+            hotkey_ready: None,
             ui_inbox,
             event_tx,
             cmd_tx,
@@ -455,7 +530,7 @@ impl PhonixApp {
             stop_local_when_idle: None,
             local_server_stopped: false,
             startup_record_key,
-            startup_whisper_provider,
+            startup_needs_managed_local,
             startup_local_model_size,
             force_quit: false,
             focus_long_dictate_text: false,
@@ -497,6 +572,23 @@ impl PhonixApp {
     #[allow(dead_code)]
     pub fn attach_local_server_state(&mut self, state: Arc<Mutex<LocalServerState>>) {
         self.local_server_state = Some(state);
+    }
+
+    /// Attach the on-disk recovery queue of failed/partial recordings shown in History.
+    pub fn attach_recovery(&mut self, recovery: Arc<Mutex<RecoveryQueue>>) {
+        self.recovery = recovery;
+        self.recovery_dirty = true;
+    }
+
+    /// Attach managed local Whisper readiness flags so Settings transitions keep the
+    /// fallback flag and hotkey gate consistent with the running server.
+    pub fn attach_local_readiness(
+        &mut self,
+        local_server_ready: Arc<AtomicBool>,
+        hotkey_ready: Arc<AtomicBool>,
+    ) {
+        self.local_server_ready = Some(local_server_ready);
+        self.hotkey_ready = Some(hotkey_ready);
     }
 
     /// Attach shutdown quiesce signals so tray Quit / exit drains active history
@@ -678,28 +770,44 @@ impl PhonixApp {
             latest_rec,
             latest_status,
             status_after_oneshot,
-            last_oneshot_was_long_dictate,
+            last_oneshot,
             pending_update_available,
             latest_update,
             long_dictate_texts,
             general_events,
+            recovery_updated,
+            header_retry_update,
+            retry_results,
         ) = {
             let mut inbox = self.ui_inbox.lock().unwrap();
             (
                 inbox.is_recording.take(),
                 inbox.latest_status.take(),
                 inbox.status_after_oneshot,
-                inbox.last_oneshot_was_long_dictate,
+                inbox.last_oneshot,
                 inbox.pending_update_available.take(),
                 inbox.latest_update.take(),
                 std::mem::take(&mut inbox.long_dictate_texts),
                 std::mem::take(&mut inbox.general_events),
+                std::mem::take(&mut inbox.recovery_updated),
+                inbox.header_retry_update.take(),
+                std::mem::take(&mut inbox.retry_results),
             )
         };
+        if recovery_updated {
+            self.recovery_dirty = true;
+        }
 
         if let Some(rec) = latest_rec {
             self.is_recording = rec;
         }
+        let latest_status = latest_status.filter(|s| {
+            !(is_local_loading_status(s)
+                && self
+                    .hotkey_ready
+                    .as_ref()
+                    .is_some_and(|r| r.load(Ordering::Acquire)))
+        });
         if !status_after_oneshot {
             if let Some(ref s) = latest_status {
                 self.status = s.clone();
@@ -768,12 +876,31 @@ impl PhonixApp {
             app.active_tab = Tab::LongDictate;
         };
 
-        if last_oneshot_was_long_dictate {
-            apply_general(self, general_events);
-            apply_long_dictate(self, long_dictate_texts);
-        } else {
-            apply_long_dictate(self, long_dictate_texts);
-            apply_general(self, general_events);
+        let apply_retries = |app: &mut Self, results: VecDeque<AppEvent>| {
+            for result in results {
+                app.apply_retry_result(result);
+            }
+        };
+
+        match last_oneshot {
+            LastOneshot::General => {
+                apply_long_dictate(self, long_dictate_texts);
+                apply_retries(self, retry_results);
+                apply_general(self, general_events);
+            }
+            LastOneshot::LongDictate => {
+                apply_general(self, general_events);
+                apply_retries(self, retry_results);
+                apply_long_dictate(self, long_dictate_texts);
+            }
+            LastOneshot::Retry => {
+                apply_general(self, general_events);
+                apply_long_dictate(self, long_dictate_texts);
+                apply_retries(self, retry_results);
+            }
+        }
+        if let Some(target) = header_retry_update {
+            self.header_retry_id = target;
         }
 
         if status_after_oneshot {
@@ -783,7 +910,143 @@ impl PhonixApp {
         }
     }
 
+    fn apply_retry_result(&mut self, result: AppEvent) {
+        self.recovery_dirty = true;
+        match result {
+            AppEvent::RetrySucceeded {
+                id,
+                text,
+                for_long_dictate,
+                copied_to_clipboard,
+            } => {
+                self.retrying_ids.remove(&id);
+                if self.header_retry_id.as_deref() == Some(id.as_str()) {
+                    self.header_retry_id = None;
+                }
+                self.history_dirty = true;
+                self.status = if for_long_dictate {
+                    if !self.long_dictate_text.is_empty() {
+                        self.long_dictate_text.push(' ');
+                    }
+                    self.long_dictate_text.push_str(&text);
+                    "Recovered - added to Long Dictate".into()
+                } else if copied_to_clipboard {
+                    "Recovered - saved to History and copied".into()
+                } else {
+                    "Recovered - saved to History".into()
+                };
+            }
+            AppEvent::RetryFailed { id, error } => {
+                self.retrying_ids.remove(&id);
+                self.status = format!("Error: Retry failed - {error}");
+            }
+            _ => {}
+        }
+    }
+
+    /// Re-read the recovery queue after it changed. Uses `try_lock` so a save in
+    /// progress never stalls a UI frame; a busy lock just retries next frame.
+    fn refresh_recovery_cache(&mut self, ctx: &egui::Context) {
+        if !self.recovery_dirty {
+            return;
+        }
+        let Ok(items) = self.recovery.try_lock().map(|q| q.items().to_vec()) else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            return;
+        };
+        self.cached_recovery = items;
+        self.recovery_dirty = false;
+        if let Some(ref id) = self.header_retry_id {
+            if !self.cached_recovery.iter().any(|it| &it.id == id) {
+                self.header_retry_id = None;
+            }
+        }
+    }
+
+    /// Saved recording the header Retry button targets, if it should show now.
+    fn header_retry_target(&self) -> Option<String> {
+        self.header_retry_id
+            .clone()
+            .filter(|_| !self.is_recording)
+            .filter(|id| self.cached_recovery.iter().any(|it| &it.id == id))
+            .filter(|id| !self.retrying_ids.contains(id))
+    }
+
+    fn request_retry(&mut self, id: String) {
+        if self.retrying_ids.contains(&id) {
+            return;
+        }
+        // Only mark busy once the pipeline accepted the command, so a full channel
+        // can never leave the card stuck on "Retrying...".
+        if self.cmd_tx.try_send(PipelineCmd::RetryFailed { id: id.clone() }).is_ok() {
+            self.header_retry_id = None;
+            self.retrying_ids.insert(id);
+            self.status = "Retrying saved recording...".into();
+        }
+    }
+
     fn apply_local_server_transition(&mut self, using_managed_local: bool) {
+        self.transition_local_server(using_managed_local);
+        if self.sync_local_readiness() {
+            let _ = self.cmd_tx.try_send(PipelineCmd::ClearIdleOverlay);
+        }
+        if !self.config.is_managed_local_primary() && is_local_loading_status(&self.status) {
+            self.status = format!(
+                "Ready - hold {} to dictate",
+                hotkey::format_hotkey_display(&self.config.record_key)
+            );
+        }
+    }
+
+    fn is_local_server_stopped(&self) -> bool {
+        self.local_server_stopped
+            || self
+                .local_server_state
+                .as_ref()
+                .is_some_and(|st| st.lock().map(|s| s.stopped).unwrap_or(false))
+    }
+
+    /// Keep readiness flags in step with the server after a Settings transition:
+    /// hotkeys wait only while a still-running managed server is the primary provider
+    /// and has not finished loading. Serialized under `local_server_state` with the
+    /// background loader so ready/failure transitions can never wedge `hotkey_ready`.
+    /// Returns `true` when `hotkey_ready` flipped from `false` to `true`.
+    fn mark_local_not_ready(&self) {
+        if let Some(ref ready) = self.local_server_ready {
+            ready.store(false, Ordering::Release);
+        }
+    }
+
+    fn sync_local_readiness(&mut self) -> bool {
+        let Some(ref hotkey_ready) = self.hotkey_ready else {
+            return false;
+        };
+        let is_primary = self.config.is_managed_local_primary();
+        let read_local_ready = || {
+            self.local_server_ready
+                .as_ref()
+                .is_some_and(|r| r.load(Ordering::Acquire))
+        };
+        if let Some(ref state_arc) = self.local_server_state {
+            let st = state_arc.lock().unwrap();
+            if st.stopped {
+                self.local_server_stopped = true;
+            }
+            let gate_on_server =
+                self.whisper_server.is_some() && !self.local_server_stopped && is_primary;
+            let new_ready = !gate_on_server || read_local_ready();
+            let prev = hotkey_ready.swap(new_ready, Ordering::AcqRel);
+            !prev && new_ready
+        } else {
+            let gate_on_server =
+                self.whisper_server.is_some() && !self.local_server_stopped && is_primary;
+            let new_ready = !gate_on_server || read_local_ready();
+            let prev = hotkey_ready.swap(new_ready, Ordering::AcqRel);
+            !prev && new_ready
+        }
+    }
+
+    fn transition_local_server(&mut self, using_managed_local: bool) {
         if let Some(ref state_arc) = self.local_server_state {
             if let Some(ref srv) = self.whisper_server {
                 if !using_managed_local {
@@ -797,13 +1060,14 @@ impl PhonixApp {
                         } else {
                             st.stop_when_idle = false;
                             st.stopped = true;
+                            self.mark_local_not_ready();
                             (false, true)
                         }
                     };
                     self.local_server_stopped = true;
                     if deferred {
                         self.status =
-                            "Saved — local server will stop after current dictation finishes."
+                            "Saved - local server will stop after current dictation finishes."
                                 .into();
                     } else if should_stop_now {
                         if let Ok(mut s) = srv.lock() {
@@ -843,6 +1107,7 @@ impl PhonixApp {
                             .map(|c| c.load(Ordering::Acquire))
                             .unwrap_or(0);
                         if still_in_flight == 0 && defer.swap(false, Ordering::AcqRel) {
+                            self.mark_local_not_ready();
                             if let Ok(mut s) = srv.lock() {
                                 s.stop();
                             }
@@ -850,19 +1115,20 @@ impl PhonixApp {
                         } else {
                             self.local_server_stopped = true;
                             self.status =
-                                "Saved — local server will stop after current dictation finishes."
+                                "Saved - local server will stop after current dictation finishes."
                                     .into();
                         }
                     } else {
                         self.local_server_stopped = true;
                         self.status =
-                            "Saved — local server will stop after current dictation finishes."
+                            "Saved - local server will stop after current dictation finishes."
                                 .into();
                     }
                 } else {
                     if let Some(ref defer) = self.stop_local_when_idle {
                         defer.store(false, Ordering::Release);
                     }
+                    self.mark_local_not_ready();
                     if let Ok(mut s) = srv.lock() {
                         s.stop();
                     }
@@ -884,6 +1150,7 @@ impl PhonixApp {
                     .inner_margin(egui::Margin::symmetric(16.0, 12.0)),
             )
             .show(ctx, |ui| {
+                self.refresh_recovery_cache(ui.ctx());
                 self.render_update_banner(ui);
                 self.render_header(ui);
                 ui.add_space(8.0);
@@ -1036,7 +1303,7 @@ impl PhonixApp {
                 else if self.update_error.is_some() {
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("Couldn't install the update right now — try again later.")
+                            RichText::new("Couldn't install the update right now - try again later.")
                                 .size(12.0)
                                 .color(Theme::DANGER),
                         );
@@ -1177,12 +1444,37 @@ impl PhonixApp {
                         .circle_filled(rect.center(), dot_size / 2.0, dot_color);
 
                     ui.add_space(8.0);
-                    ui.label(
+                    let status = egui::Label::new(
                         RichText::new(&self.status)
                             .size(14.0)
                             .color(Theme::TEXT_PRIMARY)
                             .strong(),
                     );
+                    // One-click Retry for a recording that just failed (fresh save or failed retry).
+                    let retry_id = self.header_retry_target();
+                    let Some(retry_id) = retry_id else {
+                        ui.add(status);
+                        return;
+                    };
+                    let btn_width = 58.0;
+                    let label_width = (ui.available_width() - btn_width - 8.0).max(40.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(label_width, 20.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| ui.add(status.truncate()),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let btn = egui::Button::new(
+                            RichText::new("Retry").size(12.0).color(Color32::WHITE),
+                        )
+                        .fill(Theme::ACCENT)
+                        .rounding(egui::Rounding::same(6.0))
+                        .min_size(Vec2::new(btn_width, 0.0));
+                        if ui.add(btn).on_hover_text("Retry the saved recording").clicked() {
+                            self.request_retry(retry_id);
+                            self.active_tab = Tab::History;
+                        }
+                    });
                 });
             });
     }
@@ -1193,10 +1485,15 @@ impl PhonixApp {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
 
+            let history_label = if self.cached_recovery.is_empty() {
+                "  History  ".to_string()
+            } else {
+                format!("  History ({})  ", self.cached_recovery.len())
+            };
             for (tab, label) in [
-                (Tab::History, "  History  "),
-                (Tab::LongDictate, "  Long Dictate  "),
-                (Tab::Settings, "  Settings  "),
+                (Tab::History, history_label),
+                (Tab::LongDictate, "  Long Dictate  ".to_string()),
+                (Tab::Settings, "  Settings  ".to_string()),
             ] {
                 let is_active = self.active_tab == tab;
                 let text_color = if is_active {
@@ -1258,7 +1555,7 @@ impl PhonixApp {
     fn render_history(&mut self, ui: &mut egui::Ui) {
         self.refresh_history_cache();
 
-        if self.cached_entries.is_empty() {
+        if self.cached_entries.is_empty() && self.cached_recovery.is_empty() {
             ui.add_space(80.0);
             ui.vertical_centered(|ui| {
                 ui.label(
@@ -1286,34 +1583,37 @@ impl PhonixApp {
         let mut cleared = false;
 
         // Toolbar
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(format!("{total_entries} recordings"))
-                    .size(12.0)
-                    .color(Theme::TEXT_SECONDARY),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let clear_btn = egui::Button::new(
-                    RichText::new("Clear all")
+        if total_entries > 0 {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("{total_entries} recordings"))
                         .size(12.0)
                         .color(Theme::TEXT_SECONDARY),
-                )
-                .fill(Color32::TRANSPARENT)
-                .stroke(egui::Stroke::NONE);
-                if ui.add(clear_btn).clicked() {
-                    self.clear_history_store();
-                    self.cached_entries.clear();
-                    self.cached_store_sig = (0, None);
-                    self.history_dirty = false;
-                    self.history_visible_limit = 50;
-                    cleared = true;
-                }
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let clear_btn = egui::Button::new(
+                        RichText::new("Clear all")
+                            .size(12.0)
+                            .color(Theme::TEXT_SECONDARY),
+                    )
+                    .fill(Color32::TRANSPARENT)
+                    .stroke(egui::Stroke::NONE);
+                    if ui.add(clear_btn).clicked() {
+                        self.clear_history_store();
+                        self.cached_entries.clear();
+                        self.cached_store_sig = (0, None);
+                        self.history_dirty = false;
+                        self.history_visible_limit = 50;
+                        cleared = true;
+                    }
+                });
             });
-        });
-        if cleared {
+        }
+        if cleared && self.cached_recovery.is_empty() {
             return;
         }
         ui.add_space(6.0);
+        let mut recovery_action: Option<RecoveryAction> = None;
 
         let mut to_delete: Option<String> = None;
         let total = self.cached_entries.len();
@@ -1323,6 +1623,11 @@ impl PhonixApp {
         ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                if !self.cached_recovery.is_empty() {
+                    recovery_action =
+                        render_recovery_section(ui, &self.cached_recovery, &self.retrying_ids);
+                    ui.add_space(8.0);
+                }
                 for entry in &self.cached_entries[..visible_count] {
                     egui::Frame::none()
                         .fill(Theme::BG_CARD)
@@ -1455,6 +1760,19 @@ impl PhonixApp {
 
         if load_more {
             self.history_visible_limit = self.history_visible_limit.saturating_add(50);
+        }
+
+        match recovery_action {
+            Some(RecoveryAction::Retry(id)) => self.request_retry(id),
+            Some(RecoveryAction::Dismiss(id)) => {
+                if self.cmd_tx.try_send(PipelineCmd::DismissFailed { id: id.clone() }).is_ok() {
+                    self.cached_recovery.retain(|it| it.id != id);
+                    if self.header_retry_id.as_deref() == Some(id.as_str()) {
+                        self.header_retry_id = None;
+                    }
+                }
+            }
+            None => {}
         }
 
         if let Some(id) = to_delete {
@@ -1929,8 +2247,22 @@ impl PhonixApp {
                                 ui.end_row();
                             }
 
-                            // Model size selector (only for Local provider)
-                            if self.config.whisper_provider == crate::config::WhisperProvider::Local {
+                            if self.config.whisper_provider != WhisperProvider::Local {
+                                ui.label(
+                                    RichText::new("Local fallback")
+                                        .color(Theme::TEXT_SECONDARY),
+                                );
+                                ui.checkbox(
+                                    &mut self.config.local_fallback,
+                                    "Auto-retry on local GPU Whisper if cloud fails",
+                                );
+                                ui.end_row();
+                            }
+
+                            // Model size selector (Local provider or local cloud fallback)
+                            if self.config.whisper_provider == WhisperProvider::Local
+                                || self.config.local_fallback
+                            {
                                 ui.label(
                                     RichText::new("Model size")
                                         .color(Theme::TEXT_SECONDARY),
@@ -2159,7 +2491,7 @@ impl PhonixApp {
                     ui.add_space(4.0);
 
                     egui::CollapsingHeader::new(
-                        RichText::new("Advanced — override cleanup URL / model")
+                        RichText::new("Advanced - override cleanup URL / model")
                             .small()
                             .color(Theme::TEXT_SECONDARY),
                     )
@@ -2212,10 +2544,9 @@ impl PhonixApp {
                         Ok(_) => {
                             self.settings_saved_flash = Some(Instant::now());
                             self.sync_shared_config(&self.config);
-                            let using_managed_local = self.config.whisper_provider
-                                == crate::config::WhisperProvider::Local
-                                && self.config.whisper_url_override.trim().is_empty();
-                            self.apply_local_server_transition(using_managed_local);
+                            self.apply_local_server_transition(
+                                self.config.needs_managed_local_server(),
+                            );
                         }
                         Err(e) => self.status = format!("Save failed: {e}"),
                     }
@@ -2234,33 +2565,31 @@ impl PhonixApp {
                 }
             });
 
-            let using_managed_local = self.config.whisper_provider
-                == crate::config::WhisperProvider::Local
-                && self.config.whisper_url_override.trim().is_empty();
-            let leaving_local = self.startup_whisper_provider
-                == crate::config::WhisperProvider::Local
-                && !using_managed_local
-                && !self.local_server_stopped;
-            let entering_or_changing_local = using_managed_local
-                && (self.startup_whisper_provider != crate::config::WhisperProvider::Local
+            let needs_managed_local = self.config.needs_managed_local_server();
+            let server_stopped = self.is_local_server_stopped();
+            let leaving_local = self.startup_needs_managed_local
+                && !needs_managed_local
+                && !server_stopped;
+            let entering_or_changing_local = needs_managed_local
+                && (!self.startup_needs_managed_local
                     || self.config.local_model_size != self.startup_local_model_size
-                    || self.local_server_stopped);
+                    || server_stopped);
             let local_changed = leaving_local || entering_or_changing_local;
 
             if self.config.record_key != self.startup_record_key || local_changed {
                 ui.add_space(8.0);
                 let msg = if self.config.record_key != self.startup_record_key && local_changed {
-                    "⚠ Record key and local Whisper changes take effect after restarting Phonix."
+                    "Note: record key and local Whisper changes take effect after restarting Phonix."
                         .to_string()
                 } else if leaving_local {
-                    "⚠ Whisper provider switched away from Local. Save to stop the local GPU server."
+                    "Note: local Whisper is no longer used. Save to stop the local GPU server."
                         .to_string()
                 } else if entering_or_changing_local {
-                    "⚠ Local Whisper provider/model changed. Save and restart Phonix to start/reload the local GPU server."
+                    "Note: local Whisper changed. Save and restart Phonix to start or reload the local GPU server."
                         .to_string()
                 } else {
                     format!(
-                        "⚠ Record key changed to {}. Restart the app for it to take effect.",
+                        "Note: record key changed to {}. Restart the app for it to take effect.",
                         hotkey::format_hotkey_display(&self.config.record_key),
                     )
                 };
@@ -2339,6 +2668,115 @@ fn poll_activate_event(_handle: usize) -> bool {
     false
 }
 
+enum RecoveryAction {
+    Retry(String),
+    Dismiss(String),
+}
+
+/// Warm amber "Saved for retry" card listing failed/partial recordings kept on disk.
+fn render_recovery_section(
+    ui: &mut egui::Ui,
+    items: &[FailedRecording],
+    retrying: &HashSet<String>,
+) -> Option<RecoveryAction> {
+    let mut action = None;
+    egui::Frame::none()
+        .fill(Color32::from_rgb(34, 30, 26))
+        .rounding(egui::Rounding::same(10.0))
+        .stroke(egui::Stroke::new(1.0_f32, Theme::AMBER.gamma_multiply(0.7)))
+        .inner_margin(egui::Margin::symmetric(12.0, 10.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new(format!("Saved for retry ({})", items.len()))
+                    .size(13.5)
+                    .strong()
+                    .color(Theme::AMBER),
+            );
+            ui.label(
+                RichText::new("Audio is kept on this device for 7 days so nothing you said is lost.")
+                    .size(11.5)
+                    .color(Theme::TEXT_SECONDARY),
+            );
+            for item in items {
+                ui.add_space(6.0);
+                egui::Frame::none()
+                    .fill(Theme::BG_CARD)
+                    .rounding(egui::Rounding::same(8.0))
+                    .stroke(egui::Stroke::new(0.5_f32, Theme::BORDER))
+                    .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            let (badge, color) = if item.partial {
+                                ("PARTIAL", Theme::AMBER)
+                            } else {
+                                ("FAILED", Theme::SOFT_RED)
+                            };
+                            egui::Frame::none()
+                                .fill(color.gamma_multiply(0.15))
+                                .rounding(egui::Rounding::same(4.0))
+                                .inner_margin(egui::Margin::symmetric(5.0, 1.0))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(badge).size(10.5).strong().color(color));
+                                });
+                            ui.label(
+                                RichText::new(item.timestamp.format("%b %d  %H:%M").to_string())
+                                    .size(11.5)
+                                    .color(Theme::TEXT_SECONDARY),
+                            );
+                            ui.label(
+                                RichText::new(format!("({:.1}s)", item.duration_secs))
+                                    .size(11.5)
+                                    .color(Theme::TEXT_MUTED),
+                            );
+                        });
+                        let mut detail = truncate(&item.error, 160);
+                        if item.attempts > 1 {
+                            detail.push_str(&format!(" ({} attempts)", item.attempts));
+                        }
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(detail).size(12.0).color(Theme::TEXT_SECONDARY),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            let busy = retrying.contains(&item.id);
+                            let retry_btn = egui::Button::new(
+                                RichText::new(if busy { "Retrying..." } else { "Retry" })
+                                    .size(12.0)
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(Theme::ACCENT)
+                            .rounding(egui::Rounding::same(6.0));
+                            if ui.add_enabled(!busy, retry_btn).clicked() {
+                                action = Some(RecoveryAction::Retry(item.id.clone()));
+                            }
+                            let dismiss_btn = egui::Button::new(
+                                RichText::new("Dismiss").size(12.0).color(Theme::TEXT_SECONDARY),
+                            )
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(egui::Stroke::new(0.5_f32, Theme::BORDER_SUBTLE))
+                            .rounding(egui::Rounding::same(6.0));
+                            if ui.add_enabled(!busy, dismiss_btn).clicked() {
+                                action = Some(RecoveryAction::Dismiss(item.id.clone()));
+                            }
+                        });
+                    });
+            }
+        });
+    action
+}
+
+fn is_local_loading_status(s: &str) -> bool {
+    s.starts_with("Starting local Whisper")
+        || s.starts_with("Loading Whisper")
+        || s.starts_with("Still loading Whisper")
+        || s.starts_with("Server still loading")
+}
+
 fn truncate(s: &str, max: usize) -> String {
     if s.len() <= max {
         s.to_string()
@@ -2357,7 +2795,7 @@ mod tests {
         let (event_tx, _event_rx) = crossbeam_channel::bounded(8);
         let (cmd_tx, _cmd_rx) = crossbeam_channel::bounded(8);
         let startup_record_key = config.record_key.clone();
-        let startup_whisper_provider = config.whisper_provider.clone();
+        let startup_needs_managed_local = config.needs_managed_local_server();
         let startup_local_model_size = config.local_model_size.clone();
         let initial_status = format!(
             "Ready - hold {} to dictate",
@@ -2384,6 +2822,13 @@ mod tests {
             cached_store_sig: (0, None),
             history_dirty: true,
             history_visible_limit: 50,
+            recovery: Arc::new(Mutex::new(RecoveryQueue::empty())),
+            cached_recovery: Vec::new(),
+            recovery_dirty: true,
+            retrying_ids: HashSet::new(),
+            header_retry_id: None,
+            local_server_ready: None,
+            hotkey_ready: None,
             ui_inbox: Arc::new(Mutex::new(UiEventInbox::default())),
             event_tx,
             cmd_tx,
@@ -2397,7 +2842,7 @@ mod tests {
             stop_local_when_idle: None,
             local_server_stopped: false,
             startup_record_key,
-            startup_whisper_provider,
+            startup_needs_managed_local,
             startup_local_model_size,
             focus_long_dictate_text: false,
             listening_for_key: false,
@@ -2414,6 +2859,349 @@ mod tests {
             force_quit: false,
             tray_open_requested: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    fn find_text_center(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<egui::Pos2> {
+        fn walk(shape: &egui::epaint::Shape, needle: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::epaint::Shape::Text(ts) if ts.galley.text() == needle => {
+                    Some(ts.galley.rect.translate(ts.pos.to_vec2()).center())
+                }
+                egui::epaint::Shape::Vec(children) => children.iter().find_map(|c| walk(c, needle)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|cs| walk(&cs.shape, needle))
+    }
+
+    /// Minimal headless egui driver: renders frames and simulates clicks.
+    struct Harness {
+        ctx: egui::Context,
+        time: f64,
+    }
+
+    impl Harness {
+        fn new() -> Self {
+            let ctx = egui::Context::default();
+            PhonixApp::setup_theme(&ctx);
+            Self { ctx, time: 0.0 }
+        }
+
+        fn frame(&mut self, app: &mut PhonixApp, size: Vec2, events: Vec<egui::Event>) -> egui::FullOutput {
+            self.time += 0.05;
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            self.ctx.run(raw, |ctx| app.render_ui(ctx))
+        }
+
+        /// Settle layout, then hover + press + release on the center of `label`.
+        fn click_text(&mut self, app: &mut PhonixApp, size: Vec2, label: &str) -> egui::Pos2 {
+            let _ = self.frame(app, size, Vec::new());
+            let out = self.frame(app, size, Vec::new());
+            let pos = find_text_center(&out.shapes, label)
+                .unwrap_or_else(|| panic!("{label:?} should be rendered at {size:?}"));
+            let _ = self.frame(app, size, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                let ev = egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                let _ = self.frame(app, size, vec![ev]);
+            }
+            pos
+        }
+    }
+
+    #[test]
+    fn test_history_saved_recording_card_retry_at_500_and_380() {
+        let dir = std::env::temp_dir().join(format!("phonix-app-recovery-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut queue = RecoveryQueue::load_from(dir.clone());
+        let item = queue
+            .save_failed(
+                &vec![0.1f32; 16_000 * 3],
+                16_000,
+                chrono::Local::now(),
+                "Whisper request timed out after 12s".into(),
+                false,
+                false,
+            )
+            .unwrap();
+
+        let mut app = make_headless_app(Arc::new(Mutex::new(Store::default())), Config::default());
+        app.attach_recovery(Arc::new(Mutex::new(queue)));
+        let (cmd_tx, cmd_rx) = crossbeam_channel::bounded(8);
+        app.cmd_tx = cmd_tx;
+        let mut h = Harness::new();
+
+        for size in [Vec2::new(500.0, 660.0), Vec2::new(380.0, 440.0)] {
+            app.retrying_ids.clear();
+            let out = h.frame(&mut app, size, Vec::new());
+            assert!(find_text_center(&out.shapes, "Saved for retry (1)").is_some());
+            assert!(find_text_center(&out.shapes, "FAILED").is_some());
+            assert!(find_text_center(&out.shapes, "  History (1)  ").is_some());
+            assert!(find_text_center(&out.shapes, "No recordings yet").is_none());
+
+            let pos = h.click_text(&mut app, size, "Retry");
+            assert!(pos.x < size.x - 16.0, "Retry must fit inside {size:?}");
+            match cmd_rx.try_recv() {
+                Ok(PipelineCmd::RetryFailed { id }) => assert_eq!(id, item.id),
+                _ => panic!("clicking Retry must emit PipelineCmd::RetryFailed at {size:?}"),
+            }
+            assert!(app.retrying_ids.contains(&item.id));
+            let out = h.frame(&mut app, size, Vec::new());
+            assert!(find_text_center(&out.shapes, "Retrying...").is_some());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_settings_local_fallback_reveals_model_size() {
+        let mut app = make_headless_app(Arc::new(Mutex::new(Store::default())), Config::default());
+        app.active_tab = Tab::Settings;
+        let size = Vec2::new(500.0, 2400.0);
+        let mut h = Harness::new();
+
+        // egui Grids measure invisibly on their first frame, so settle one frame first.
+        let _ = h.frame(&mut app, size, Vec::new());
+        let out = h.frame(&mut app, size, Vec::new());
+        assert!(find_text_center(&out.shapes, "Local fallback").is_some());
+        assert!(find_text_center(&out.shapes, "Model size").is_none());
+
+        h.click_text(&mut app, size, "Auto-retry on local GPU Whisper if cloud fails");
+        assert!(app.config.local_fallback);
+        let out = h.frame(&mut app, size, Vec::new());
+        assert!(find_text_center(&out.shapes, "Model size").is_some());
+        assert!(app.config.needs_managed_local_server());
+    }
+
+    #[test]
+    fn test_header_retry_only_for_fresh_failures() {
+        let dir = std::env::temp_dir().join(format!("phonix-app-header-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let queue = Arc::new(Mutex::new(RecoveryQueue::load_from(dir.clone())));
+        let save = |q: &Arc<Mutex<RecoveryQueue>>| {
+            q.lock()
+                .unwrap()
+                .save_failed(
+                    &vec![0.1f32; 16_000],
+                    16_000,
+                    chrono::Local::now(),
+                    "Whisper request timed out after 12s".into(),
+                    false,
+                    false,
+                )
+                .unwrap()
+                .id
+        };
+        let older = save(&queue);
+
+        let mut app = make_headless_app(Arc::new(Mutex::new(Store::default())), Config::default());
+        app.attach_recovery(Arc::clone(&queue));
+        let (cmd_tx, _cmd_rx) = crossbeam_channel::bounded(8);
+        app.cmd_tx = cmd_tx;
+        let size = Vec2::new(500.0, 660.0);
+        let mut h = Harness::new();
+        let push = |app: &mut PhonixApp, ev: AppEvent| {
+            app.ui_inbox.lock().unwrap().push(ev);
+            app.drain_inbox();
+        };
+        let _ = h.frame(&mut app, size, Vec::new());
+        assert_eq!(app.header_retry_target(), None, "items loaded at startup never announce");
+
+        // An unrelated error must not resurrect Retry for an older saved item.
+        push(&mut app, AppEvent::Error("Mic error: device unplugged".into()));
+        let _ = h.frame(&mut app, size, Vec::new());
+        assert_eq!(app.header_retry_target(), None);
+        assert!(app.status.starts_with("Error:"), "status={}", app.status);
+
+        // A genuinely new saved recording announced by RecoveryUpdated(Some(id)) is offered.
+        let newer = save(&queue);
+        push(&mut app, AppEvent::RecoveryUpdated(Some(newer.clone())));
+        let _ = h.frame(&mut app, size, Vec::new());
+        assert_eq!(app.header_retry_target(), Some(newer.clone()));
+
+        // A partial transcript that delivers Transcribed then RecoveryUpdated(Some(id))
+        // in the same frame keeps the header Retry button visible with the partial banner.
+        {
+            let mut inbox = app.ui_inbox.lock().unwrap();
+            inbox.push(AppEvent::Transcribed {
+                text: "partial words".into(),
+                for_long_dictate: false,
+            });
+            inbox.push(AppEvent::RecoveryUpdated(Some(newer.clone())));
+        }
+        app.drain_inbox();
+        let _ = h.frame(&mut app, size, Vec::new());
+        assert_eq!(app.header_retry_target(), Some(newer.clone()));
+
+        // A new recording hides it.
+        push(&mut app, AppEvent::RecordingStarted);
+        push(&mut app, AppEvent::RecordingStopped);
+        let _ = h.frame(&mut app, size, Vec::new());
+        assert_eq!(app.header_retry_target(), None);
+
+        // Stale RetrySucceeded before a newer failure must not wipe the newer header Retry
+        // or its error status (e.g., while minimized to tray).
+        {
+            let mut inbox = app.ui_inbox.lock().unwrap();
+            inbox.push(AppEvent::RetrySucceeded {
+                id: older.clone(),
+                text: "recovered old".into(),
+                for_long_dictate: false,
+                copied_to_clipboard: true,
+            });
+            inbox.push(AppEvent::RecoveryUpdated(Some(newer.clone())));
+            inbox.push(AppEvent::Error("Timed out - saved, retry from History".into()));
+        }
+        app.drain_inbox();
+        let _ = h.frame(&mut app, size, Vec::new());
+        assert_eq!(app.header_retry_target(), Some(newer.clone()));
+        assert_eq!(app.status, "Error: Timed out - saved, retry from History");
+
+        // Stale RetryFailed before a newer successful dictation must not resurrect Retry
+        // or clobber Ready status.
+        {
+            let mut inbox = app.ui_inbox.lock().unwrap();
+            inbox.push(AppEvent::RetryFailed {
+                id: older.clone(),
+                error: "still offline".into(),
+            });
+            inbox.push(AppEvent::RecordingStarted);
+            inbox.push(AppEvent::RecordingStopped);
+            inbox.push(AppEvent::Transcribed {
+                text: "clean dictation".into(),
+                for_long_dictate: false,
+            });
+        }
+        app.drain_inbox();
+        let _ = h.frame(&mut app, size, Vec::new());
+        assert_eq!(app.header_retry_target(), None);
+        assert!(app.status.starts_with("Ready - hold "), "status={}", app.status);
+
+        // A failed retry of the older item when it is the latest event offers it again.
+        push(&mut app, AppEvent::RetryFailed { id: older.clone(), error: "still offline".into() });
+        let _ = h.frame(&mut app, size, Vec::new());
+        assert_eq!(app.header_retry_target(), Some(older.clone()));
+        assert_eq!(app.status, "Error: Retry failed - still offline");
+
+        // A refresh without a new arrival keeps the target; dismissing it clears it.
+        push(&mut app, AppEvent::RecoveryUpdated(None));
+        let _ = h.frame(&mut app, size, Vec::new());
+        assert_eq!(app.header_retry_target(), Some(older.clone()));
+        queue.lock().unwrap().remove(&older);
+        push(&mut app, AppEvent::RecoveryUpdated(None));
+        let _ = h.frame(&mut app, size, Vec::new());
+        assert_eq!(app.header_retry_target(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_local_transition_keeps_readiness_flags_consistent() {
+        use crate::config::WhisperProvider;
+        let mut cfg = Config::default();
+        cfg.whisper_provider = WhisperProvider::Local;
+        let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
+        let mut app = make_headless_app(Arc::new(Mutex::new(Store::default())), cfg);
+        app.cmd_tx = cmd_tx;
+        app.whisper_server = Some(Arc::new(Mutex::new(crate::server::WhisperServer::new())));
+        let state = Arc::new(Mutex::new(LocalServerState::default()));
+        app.attach_local_server_state(Arc::clone(&state));
+        let local_ready = Arc::new(AtomicBool::new(true));
+        let hotkey_ready = Arc::new(AtomicBool::new(true));
+        app.attach_local_readiness(Arc::clone(&local_ready), Arc::clone(&hotkey_ready));
+        let apply = |app: &mut PhonixApp, provider: WhisperProvider, fallback: bool| {
+            app.config.whisper_provider = provider;
+            app.config.local_fallback = fallback;
+            let managed = app.config.needs_managed_local_server();
+            app.apply_local_server_transition(managed);
+        };
+
+        // Local (ready) -> Cloud + fallback: the server keeps running as standby.
+        apply(&mut app, WhisperProvider::Groq, true);
+        assert!(local_ready.load(Ordering::Acquire));
+        assert!(hotkey_ready.load(Ordering::Acquire));
+        assert!(cmd_rx.try_recv().is_err());
+
+        // Cloud + fallback while the standby is still loading -> Local: hotkeys wait.
+        local_ready.store(false, Ordering::Release);
+        apply(&mut app, WhisperProvider::Local, false);
+        assert!(!hotkey_ready.load(Ordering::Acquire));
+
+        // Switching away while loading clears both the sticky loading status and idle overlay.
+        app.status = "Server still loading, please wait...".into();
+        apply(&mut app, WhisperProvider::Groq, true);
+        assert!(app.status.starts_with("Ready - hold "));
+        assert!(hotkey_ready.load(Ordering::Acquire));
+        assert!(matches!(cmd_rx.try_recv(), Ok(PipelineCmd::ClearIdleOverlay)));
+
+        // Stale in-flight loading status after hotkey_ready is true must not clobber status.
+        app.ui_inbox
+            .lock()
+            .unwrap()
+            .push(AppEvent::StatusUpdate("Loading Whisper (large-v3)... 15s".into()));
+        app.drain_inbox();
+        assert!(app.status.starts_with("Ready - hold "));
+
+        // If the standby server failed to launch (stopped = true), switching to Local
+        // must NOT lock hotkeys on "Local server loading...".
+        state.lock().unwrap().stopped = true;
+        apply(&mut app, WhisperProvider::Local, false);
+        assert!(app.local_server_stopped);
+        assert!(hotkey_ready.load(Ordering::Acquire));
+
+        // Reset to running, then Cloud only: server stops and hotkeys stay ready.
+        state.lock().unwrap().stopped = false;
+        app.local_server_stopped = false;
+        local_ready.store(true, Ordering::Release);
+        apply(&mut app, WhisperProvider::Groq, false);
+        assert!(!local_ready.load(Ordering::Acquire));
+        assert!(hotkey_ready.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn test_ui_inbox_preserves_retry_events_across_1000_events() {
+        let mut inbox = UiEventInbox::default();
+        inbox.push(AppEvent::RecoveryUpdated(None));
+        inbox.push(AppEvent::RetrySucceeded {
+            id: "rec_a".into(),
+            text: "recovered thought".into(),
+            for_long_dictate: false,
+            copied_to_clipboard: true,
+        });
+        inbox.push(AppEvent::RetryFailed {
+            id: "rec_b".into(),
+            error: "still offline".into(),
+        });
+        for i in 0..1000 {
+            inbox.push(AppEvent::RecordingStarted);
+            inbox.push(AppEvent::StatusUpdate(format!("status-{i}")));
+            inbox.push(AppEvent::RecordingStopped);
+            inbox.push(AppEvent::Transcribed {
+                text: format!("auto-paste-{i}"),
+                for_long_dictate: false,
+            });
+            inbox.push(AppEvent::Error(format!("transient-err-{i}")));
+        }
+        assert!(inbox.recovery_updated);
+        assert_eq!(inbox.retry_results.len(), 2);
+
+        let mut app = make_headless_app(Arc::new(Mutex::new(Store::default())), Config::default());
+        app.retrying_ids.extend(["rec_a".to_string(), "rec_b".to_string()]);
+        app.recovery_dirty = false;
+        *app.ui_inbox.lock().unwrap() = inbox;
+        app.drain_inbox();
+
+        assert!(app.retrying_ids.is_empty(), "both retries must clear their busy state");
+        assert!(app.recovery_dirty && app.history_dirty);
+        assert_eq!(app.header_retry_id, None, "newer dictations supersede older RetryFailed");
+        assert_eq!(app.status, "Error: transient-err-999");
     }
 
     #[test]
@@ -2461,7 +3249,7 @@ mod tests {
         assert_eq!(inbox.long_dictate_texts[1], "second paragraph");
         assert_eq!(inbox.is_recording, Some(false));
         assert!(!inbox.status_after_oneshot);
-        assert!(inbox.last_oneshot_was_long_dictate);
+        assert_eq!(inbox.last_oneshot, LastOneshot::LongDictate);
 
         // Drain into PhonixApp and verify all preserved state lands cleanly
         let mut app = make_headless_app(Arc::new(Mutex::new(Store::default())), Config::default());
@@ -2638,21 +3426,6 @@ mod tests {
         app.active_tab = Tab::History;
         let _ = run_frame(&mut app, Vec2::new(500.0, 660.0), Vec::new());
         let out = run_frame(&mut app, Vec2::new(500.0, 660.0), Vec::new());
-
-        fn find_text_center(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<egui::Pos2> {
-            fn walk(shape: &egui::epaint::Shape, needle: &str) -> Option<egui::Pos2> {
-                match shape {
-                    egui::epaint::Shape::Text(ts) if ts.galley.text() == needle => {
-                        Some(ts.galley.rect.translate(ts.pos.to_vec2()).center())
-                    }
-                    egui::epaint::Shape::Vec(children) => {
-                        children.iter().find_map(|c| walk(c, needle))
-                    }
-                    _ => None,
-                }
-            }
-            shapes.iter().find_map(|cs| walk(&cs.shape, needle))
-        }
 
         let clear_pos = find_text_center(&out.shapes, "Clear all")
             .expect("Clear all button should be rendered on populated History tab");

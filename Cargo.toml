@@ -1,6 +1,6 @@
 [package]
 name = "phonix"
-version = "1.5.6"
+version = "1.5.7"
 edition = "2021"
 description = "Local voice dictation — hold a key, speak, text appears anywhere"
 license = "MIT"

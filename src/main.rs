@@ -8,6 +8,7 @@ mod config;
 mod hotkey;
 mod overlay;
 mod paste;
+mod recovery;
 mod server;
 mod sound;
 mod store;
@@ -129,6 +130,7 @@ fn dbg_log(msg: &str) {
 struct LocalJobGuard {
     state: Arc<Mutex<app::LocalServerState>>,
     server: Option<Arc<Mutex<server::WhisperServer>>>,
+    local_server_ready: Arc<AtomicBool>,
 }
 
 impl LocalJobGuard {
@@ -136,10 +138,9 @@ impl LocalJobGuard {
         cfg: &Config,
         state: &Arc<Mutex<app::LocalServerState>>,
         server: &Option<Arc<Mutex<server::WhisperServer>>>,
+        local_server_ready: &Arc<AtomicBool>,
     ) -> Option<Self> {
-        let managed_local = cfg.whisper_provider == config::WhisperProvider::Local
-            && cfg.whisper_url_override.trim().is_empty();
-        if !managed_local || server.is_none() {
+        if !cfg.needs_managed_local_server() || server.is_none() {
             return None;
         }
         let mut st = state.lock().unwrap();
@@ -150,6 +151,7 @@ impl LocalJobGuard {
         Some(Self {
             state: Arc::clone(state),
             server: server.clone(),
+            local_server_ready: Arc::clone(local_server_ready),
         })
     }
 }
@@ -162,6 +164,7 @@ impl Drop for LocalJobGuard {
             if st.active_jobs == 0 && st.stop_when_idle && !st.stopped {
                 st.stop_when_idle = false;
                 st.stopped = true;
+                self.local_server_ready.store(false, Ordering::Release);
                 true
             } else {
                 false
@@ -305,7 +308,7 @@ fn acquire_single_instance() -> SingleInstanceOutcome {
                     let _ = CloseHandle(handle);
                     let signaled = signal_existing_instance();
                     dbg_log(&format!(
-                        "second instance prevented — existing Phonix window signaled={signaled}"
+                        "second instance prevented - existing Phonix window signaled={signaled}"
                     ));
                     return SingleInstanceOutcome::DuplicateSignaled;
                 }
@@ -329,7 +332,7 @@ fn acquire_single_instance() -> SingleInstanceOutcome {
                 if is_existing {
                     let signaled = signal_existing_instance();
                     dbg_log(&format!(
-                        "second instance prevented (access probe) — existing Phonix window signaled={signaled}"
+                        "second instance prevented (access probe) - existing Phonix window signaled={signaled}"
                     ));
                     SingleInstanceOutcome::DuplicateSignaled
                 } else {
@@ -669,19 +672,266 @@ impl Drop for SeqGuard {
     }
 }
 
-fn short_error_pill(err: &str) -> String {
+/// Short class of a transcription error, used to build overlay pills.
+#[derive(Clone, Copy)]
+enum ErrorKind {
+    TimedOut,
+    RateLimited,
+    BadKey,
+    Offline,
+    Other,
+}
+
+fn error_kind(err: &str) -> ErrorKind {
     let lower = err.to_lowercase();
-    if lower.contains("timed out") || lower.contains("timeout") {
-        "Timed out — try again".into()
+    if lower.contains("timed out") || lower.contains("timeout") || lower.contains("deadline") {
+        ErrorKind::TimedOut
     } else if lower.contains("429") || lower.contains("rate limit") {
-        "Rate limited — wait".into()
+        ErrorKind::RateLimited
     } else if lower.contains("401") || lower.contains("403") || lower.contains("api key") {
-        "Invalid API key".into()
+        ErrorKind::BadKey
     } else if lower.contains("connect") || lower.contains("reach") || lower.contains("dns") {
-        "Network error".into()
+        ErrorKind::Offline
     } else {
-        "Transcription failed".into()
+        ErrorKind::Other
     }
+}
+
+/// Overlay pill (<= 24 ASCII chars) for an error whose audio could not be saved.
+fn short_error_pill(err: &str) -> &'static str {
+    match error_kind(err) {
+        ErrorKind::TimedOut => "Timed out - try again",
+        ErrorKind::RateLimited => "Rate limited - wait",
+        ErrorKind::BadKey => "Invalid API key",
+        ErrorKind::Offline => "Network error",
+        ErrorKind::Other => "Transcription failed",
+    }
+}
+
+/// Overlay pill (<= 24 ASCII chars) for an error whose audio was saved for retry.
+fn saved_error_pill(err: &str) -> &'static str {
+    match error_kind(err) {
+        ErrorKind::TimedOut => "Timed out - saved",
+        ErrorKind::RateLimited => "Rate limited - saved",
+        ErrorKind::BadKey => "Invalid key - saved",
+        ErrorKind::Offline => "Offline - saved",
+        ErrorKind::Other => "Failed - saved",
+    }
+}
+
+/// Persist a failed/partial recording to the recovery queue off the async reactor.
+/// Returns the saved recording's id when the audio is safely on disk.
+#[allow(clippy::too_many_arguments)]
+async fn save_to_recovery(
+    recovery: &Arc<Mutex<recovery::RecoveryQueue>>,
+    samples: Arc<[f32]>,
+    sample_rate: u32,
+    recorded_at: chrono::DateTime<chrono::Local>,
+    error: String,
+    partial: bool,
+    for_long_dictate: bool,
+) -> Option<String> {
+    if samples.is_empty() {
+        return None;
+    }
+    let queue = Arc::clone(recovery);
+    let res = tokio::task::spawn_blocking(move || {
+        let mut q = queue.lock().map_err(|_| anyhow::anyhow!("recovery queue lock poisoned"))?;
+        q.save_failed(&samples, sample_rate, recorded_at, error, partial, for_long_dictate)
+    })
+    .await;
+    match res {
+        Ok(Ok(item)) => {
+            dbg_log(&format!(
+                "saved recording {} ({:.1}s) for retry: {}",
+                item.id, item.duration_secs, item.error
+            ));
+            Some(item.id)
+        }
+        Ok(Err(e)) => {
+            dbg_log(&format!("could not save recording for retry: {e}"));
+            None
+        }
+        Err(e) => {
+            dbg_log(&format!("recovery save task failed: {e}"));
+            None
+        }
+    }
+}
+
+/// Re-run a failed cloud transcription on the managed local Whisper server.
+async fn local_fallback_transcribe(
+    samples: Arc<[f32]>,
+    sample_rate: u32,
+    cfg: &Config,
+    clients: &whisper::CloudClients,
+    cloud_err: anyhow::Error,
+) -> anyhow::Result<whisper::TranscribeResult> {
+    dbg_log(&format!("cloud whisper failed ({cloud_err}); trying local fallback"));
+    let t0 = Instant::now();
+    let res = whisper::transcribe(samples, sample_rate, &cfg.as_local_fallback(), clients, |_| {})
+        .await
+        .map_err(|local_err| anyhow::anyhow!("{cloud_err} (local fallback failed: {local_err})"));
+    dbg_log(&format!(
+        "local fallback {} in {}ms",
+        if res.is_ok() { "succeeded" } else { "failed" },
+        t0.elapsed().as_millis()
+    ));
+    res
+}
+
+/// Push a transcript into in-memory History and queue its atomic persistence.
+fn push_history(store: &Mutex<Store>, writer: &StoreWriter, entry: Entry, tag: &str) -> bool {
+    match store.lock() {
+        Ok(mut s) => match s.push_snapshot_with_rev(entry) {
+            Ok((rev, json)) => {
+                writer.submit(rev, json);
+                true
+            }
+            Err(e) => {
+                dbg_log(&format!("{tag} history serialize error: {e}"));
+                false
+            }
+        },
+        Err(_) => {
+            dbg_log(&format!("{tag} history store lock poisoned"));
+            false
+        }
+    }
+}
+
+/// Local fallback is usable right now: the cloud config opted in, this job holds a
+/// local guard, and the managed server has finished loading. Read lazily at failure
+/// time so a server that finished loading mid-dictation is used.
+fn local_fallback_available(cfg: &Config, has_local_guard: bool, local_server_ready: &AtomicBool) -> bool {
+    whisper::is_cloud_whisper(cfg)
+        && cfg.local_fallback
+        && has_local_guard
+        && local_server_ready.load(Ordering::Acquire)
+}
+
+/// Everything a History "Retry" needs, pinned when the command arrives.
+struct RetryJob {
+    id: String,
+    cfg: Config,
+    local_guard: Option<LocalJobGuard>,
+    started_managed_local: bool,
+    local_server_ready: Arc<AtomicBool>,
+    recovery: Arc<Mutex<recovery::RecoveryQueue>>,
+    store: Arc<Mutex<Store>>,
+    store_writer: StoreWriter,
+    clients: whisper::CloudClients,
+    tx: Sender<AppEvent>,
+    _history_guard: HistoryJobGuard,
+}
+
+/// Retry one saved recording; on success it lands in History (original timestamp),
+/// is removed from the recovery queue, and is copied to the clipboard (never
+/// auto-pasted, since Phonix itself is the foreground window).
+async fn retry_failed_recording(job: RetryJob) {
+    let tag = format!("retry {}", job.id);
+    let _ = job.tx.try_send(AppEvent::StatusUpdate("Retrying saved recording...".into()));
+    match run_retry(&job, &tag).await {
+        Ok((text, for_ld)) => {
+            let copied = !for_ld && copy_to_clipboard(text.clone()).await;
+            dbg_log(&format!("{tag} succeeded (copied={copied})"));
+            let _ = job.tx.try_send(AppEvent::RetrySucceeded {
+                id: job.id.clone(),
+                text,
+                for_long_dictate: for_ld,
+                copied_to_clipboard: copied,
+            });
+        }
+        Err((error, counts_as_attempt)) => {
+            dbg_log(&format!("{tag} failed: {error}"));
+            if counts_as_attempt {
+                let queue = Arc::clone(&job.recovery);
+                let (id, err) = (job.id.clone(), error.clone());
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Ok(mut q) = queue.lock() {
+                        q.record_retry_failure(&id, err);
+                    }
+                })
+                .await;
+            }
+            let _ = job.tx.try_send(AppEvent::RetryFailed {
+                id: job.id.clone(),
+                error,
+            });
+        }
+    }
+}
+
+/// Returns `(text, for_long_dictate)` or `(error, counts_as_attempt)`.
+async fn run_retry(job: &RetryJob, tag: &str) -> Result<(String, bool), (String, bool)> {
+    let cfg = &job.cfg;
+    if cfg.is_managed_local_primary() && (!job.started_managed_local || job.local_guard.is_none()) {
+        return Err(("Restart Phonix to start the local Whisper server.".into(), false));
+    }
+    if cfg.is_managed_local_primary() && !job.local_server_ready.load(Ordering::Acquire) {
+        return Err(("Local Whisper is still loading - try again in a moment.".into(), false));
+    }
+
+    let queue = Arc::clone(&job.recovery);
+    let id = job.id.clone();
+    let loaded = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let q = queue.lock().map_err(|_| anyhow::anyhow!("Recovery queue unavailable"))?;
+        let item = q.get(&id).cloned().ok_or_else(|| anyhow::anyhow!("Saved recording not found"))?;
+        let (samples, rate) = q.load_audio(&id)?;
+        Ok((samples, rate, item.timestamp, item.for_long_dictate))
+    })
+    .await;
+    let (samples, sample_rate, recorded_at, for_ld) = match loaded {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => return Err((e.to_string(), true)),
+        Err(e) => return Err((format!("Retry task failed: {e}"), false)),
+    };
+    let samples: Arc<[f32]> = Arc::from(samples);
+
+    let on_retry = |reason: &str| dbg_log(&format!("{tag} whisper retry/hedge ({reason})"));
+    let tr = match whisper::transcribe(Arc::clone(&samples), sample_rate, cfg, &job.clients, on_retry).await {
+        Err(cloud_err)
+            if local_fallback_available(cfg, job.local_guard.is_some(), &job.local_server_ready) =>
+        {
+            local_fallback_transcribe(samples, sample_rate, cfg, &job.clients, cloud_err).await
+        }
+        other => other,
+    }
+    .map_err(|e| (e.to_string(), true))?;
+
+    let raw = tr.text;
+    if raw.trim().is_empty() {
+        return Err(("No speech detected in saved recording".into(), true));
+    }
+    let text = if cfg.cleanup_enabled {
+        let result = cleanup::cleanup(&raw, cfg, &job.clients).await;
+        if let Some(err) = result.error {
+            dbg_log(&format!("{tag} cleanup fallback: {err}"));
+        }
+        result.text
+    } else {
+        raw.clone()
+    };
+
+    let entry = Entry::with_timestamp(text.clone(), raw, recorded_at);
+    if !push_history(&job.store, &job.store_writer, entry, tag) {
+        return Err(("Could not save the transcript to History".into(), true));
+    }
+    let queue = Arc::clone(&job.recovery);
+    let id = job.id.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Ok(mut q) = queue.lock() {
+            q.remove(&id);
+        }
+    })
+    .await;
+    Ok((text, for_ld))
+}
+
+async fn copy_to_clipboard(text: String) -> bool {
+    tokio::task::spawn_blocking(move || paste::copy_text(&text).is_ok())
+        .await
+        .unwrap_or(false)
 }
 
 fn main() -> eframe::Result<()> {
@@ -719,6 +969,7 @@ fn main() -> eframe::Result<()> {
 
     let store = Arc::new(Mutex::new(Store::load()));
     let store_writer = StoreWriter::new();
+    let recovery = Arc::new(Mutex::new(recovery::RecoveryQueue::load()));
     let local_server_state = Arc::new(Mutex::new(app::LocalServerState::default()));
     let shutting_down = Arc::new(AtomicBool::new(false));
     let active_history_jobs = Arc::new(AtomicUsize::new(0));
@@ -748,16 +999,21 @@ fn main() -> eframe::Result<()> {
 
     let coord = PipelineCoord::new();
 
-    // ── Local Whisper server (auto-start when provider = Local and no custom URL override) ─
-    let managed_local_server = config.whisper_provider == config::WhisperProvider::Local
-        && config.whisper_url_override.is_empty();
-    let server_ready = Arc::new(AtomicBool::new(!managed_local_server));
+    // -- Managed local Whisper server (primary provider or standby cloud fallback).
+    // `local_server_ready`: the server answers health checks (either role).
+    // `hotkey_ready`: hotkeys may start recording (false only while a primary loads).
+    let local_server_ready = Arc::new(AtomicBool::new(false));
+    let hotkey_ready = Arc::new(AtomicBool::new(!config.is_managed_local_primary()));
     let _whisper_server = maybe_start_local_server(
         &config,
+        &shared_config,
         &event_tx,
-        &server_ready,
+        &local_server_ready,
+        &hotkey_ready,
         &shared_overlay,
         &coord,
+        &local_server_state,
+        &shutting_down,
     );
     let tray_whisper_server = _whisper_server.clone();
     let started_managed_local = _whisper_server.is_some();
@@ -781,7 +1037,7 @@ fn main() -> eframe::Result<()> {
         config.record_key.clone(),
         hotkey_tx,
         Arc::clone(&paste_guard),
-        Arc::clone(&server_ready),
+        Arc::clone(&hotkey_ready),
     );
 
     // ── Pipeline thread ───────────────────────────────────────────────────────
@@ -790,7 +1046,8 @@ fn main() -> eframe::Result<()> {
         let event_tx = event_tx.clone();
         let cmd_rx = cmd_rx;
         let pipeline_overlay = Arc::clone(&shared_overlay);
-        let server_ready = Arc::clone(&server_ready);
+        let hotkey_ready = Arc::clone(&hotkey_ready);
+        let local_server_ready = Arc::clone(&local_server_ready);
         let paste_guard = Arc::clone(&paste_guard);
         let store = Arc::clone(&store);
         let store_writer = store_writer.clone();
@@ -800,6 +1057,7 @@ fn main() -> eframe::Result<()> {
         let active_history_jobs = Arc::clone(&active_history_jobs);
         let pipeline_whisper_server = _whisper_server.clone();
         let coord = coord.clone();
+        let recovery = Arc::clone(&recovery);
         std::thread::Builder::new()
             .name("phonix-pipeline".into())
             .spawn(move || {
@@ -881,6 +1139,8 @@ fn main() -> eframe::Result<()> {
                     let hwnd = target_hwnd;
                     let for_ld = long_dictate;
                     let clients = clients.clone();
+                    let recovery = Arc::clone(&recovery);
+                    let local_server_ready = Arc::clone(&local_server_ready);
                     let Some(history_job_guard) =
                         HistoryJobGuard::try_acquire(&shutting_down, &active_history_jobs)
                     else {
@@ -937,11 +1197,11 @@ fn main() -> eframe::Result<()> {
                                 &ov,
                                 &tx,
                                 None,
-                                Some("Mic silent — check input"),
+                                Some("Mic silent - check input"),
                                 None,
                             );
                             let _ = tx.try_send(AppEvent::Error(
-                                "Microphone captured silence — check mute switch or input device"
+                                "Microphone captured silence - check mute switch or input device"
                                     .into(),
                             ));
                             tokio::time::sleep(Duration::from_millis(2500)).await;
@@ -959,8 +1219,7 @@ fn main() -> eframe::Result<()> {
                         // Guard: if user switched Whisper to managed Local in Settings
                         // without restarting Phonix (or the managed server was already stopped),
                         // don't post audio to an unstarted/stopped port 8080.
-                        if cfg.whisper_provider == config::WhisperProvider::Local
-                            && cfg.whisper_url_override.is_empty()
+                        if cfg.is_managed_local_primary()
                             && (!started_managed_local || !has_local_guard)
                         {
                             let msg = "Restart Phonix to start the local Whisper server.".to_string();
@@ -972,7 +1231,7 @@ fn main() -> eframe::Result<()> {
                                 &ov,
                                 &tx,
                                 None,
-                                Some("Restart Phonix for Local GPU"),
+                                Some("Restart for Local GPU"),
                                 None,
                             );
                             let _ = tx.try_send(AppEvent::Error(msg));
@@ -997,6 +1256,11 @@ fn main() -> eframe::Result<()> {
                             Some("Transcribing\u{2026}".into()),
                         );
 
+                        // Shared, zero-copy handle reused for local fallback + recovery persistence.
+                        let samples_arc: Arc<[f32]> = Arc::from(samples);
+                        let can_local_fallback =
+                            || local_fallback_available(&cfg, has_local_guard, &local_server_ready);
+
                         let coord_retry = coord.clone();
                         let ov_retry = Arc::clone(&ov);
                         let tx_retry = tx.clone();
@@ -1016,11 +1280,11 @@ fn main() -> eframe::Result<()> {
 
                         let tr_res = match chunk_session {
                             Some(cs) if cs.chunks_dispatched() > 0 => {
-                                cs.finalize(samples, on_retry).await
+                                cs.finalize(Arc::clone(&samples_arc), on_retry).await
                             }
                             _ => {
                                 whisper::transcribe(
-                                    samples,
+                                    Arc::clone(&samples_arc),
                                     sample_rate,
                                     &cfg,
                                     &clients,
@@ -1030,22 +1294,61 @@ fn main() -> eframe::Result<()> {
                             }
                         };
 
-                        let tr = match tr_res {
+                        let tr_res = match tr_res {
+                            Err(cloud_err) if can_local_fallback() => {
+                                coord.update_display(
+                                    my_gen,
+                                    &ov,
+                                    &tx,
+                                    Some(overlay::STATE_RETRYING),
+                                    None,
+                                    Some("Cloud failed - trying local Whisper...".into()),
+                                );
+                                local_fallback_transcribe(
+                                    Arc::clone(&samples_arc),
+                                    sample_rate,
+                                    &cfg,
+                                    &clients,
+                                    cloud_err,
+                                )
+                                .await
+                            }
+                            other => other,
+                        };
+
+                        let mut tr = match tr_res {
                             Ok(r) => r,
                             Err(e) => {
                                 let err_str = e.to_string();
                                 dbg_log(&format!("job#{my_seq} whisper FAILED: {err_str}"));
                                 seq_guard.finish();
                                 sound::play_error_with_preset(&cfg.sound_preset);
-                                coord.update_display(
-                                    my_gen,
-                                    &ov,
-                                    &tx,
-                                    None,
-                                    Some(&short_error_pill(&err_str)),
-                                    None,
-                                );
-                                let _ = tx.try_send(AppEvent::Error(err_str));
+                                let saved_id = save_to_recovery(
+                                    &recovery,
+                                    Arc::clone(&samples_arc),
+                                    sample_rate,
+                                    recorded_at,
+                                    err_str.clone(),
+                                    false,
+                                    for_ld,
+                                )
+                                .await;
+                                if let Some(ref id) = saved_id {
+                                    let _ = tx.try_send(AppEvent::RecoveryUpdated(Some(id.clone())));
+                                }
+                                let saved = saved_id.is_some();
+                                let pill = if saved {
+                                    saved_error_pill(&err_str)
+                                } else {
+                                    short_error_pill(&err_str)
+                                };
+                                coord.update_display(my_gen, &ov, &tx, None, Some(pill), None);
+                                let status = if saved {
+                                    format!("{err_str} - saved, retry from History")
+                                } else {
+                                    err_str
+                                };
+                                let _ = tx.try_send(AppEvent::Error(status));
                                 tokio::time::sleep(Duration::from_millis(2500)).await;
                                 coord.update_display(
                                     my_gen,
@@ -1059,12 +1362,57 @@ fn main() -> eframe::Result<()> {
                             }
                         };
 
+                        // Partial chunked result: try the full clip on local Whisper first, then
+                        // keep the full audio on disk so nothing spoken is ever lost.
+                        if let Some(ref warn) = tr.partial_warning {
+                            dbg_log(&format!("job#{my_seq} partial transcript warning: {warn}"));
+                            if can_local_fallback() {
+                                coord.update_display(
+                                    my_gen,
+                                    &ov,
+                                    &tx,
+                                    Some(overlay::STATE_RETRYING),
+                                    None,
+                                    Some("Partial cloud result - trying local Whisper...".into()),
+                                );
+                                match local_fallback_transcribe(
+                                    Arc::clone(&samples_arc),
+                                    sample_rate,
+                                    &cfg,
+                                    &clients,
+                                    anyhow::anyhow!("partial cloud transcript"),
+                                )
+                                .await
+                                {
+                                    Ok(local_tr) if !local_tr.text.trim().is_empty() => tr = local_tr,
+                                    Ok(_) => dbg_log(&format!(
+                                        "job#{my_seq} local fallback empty; keeping partial transcript"
+                                    )),
+                                    Err(_) => {}
+                                }
+                            }
+                        }
+                        let partial_saved_id = if tr.partial_warning.is_some() {
+                            save_to_recovery(
+                                &recovery,
+                                Arc::clone(&samples_arc),
+                                sample_rate,
+                                recorded_at,
+                                "Partial transcript - retry for full audio".into(),
+                                true,
+                                for_ld,
+                            )
+                            .await
+                        } else {
+                            None
+                        };
+
                         let raw = tr.text;
                         let partial_warning = tr.partial_warning;
-                        if let Some(ref warn) = partial_warning {
-                            dbg_log(&format!("job#{my_seq} partial transcript warning: {warn}"));
-                        }
                         if raw.is_empty() {
+                            if let Some(saved_id) = partial_saved_id {
+                                let _ = tx.try_send(AppEvent::RecoveryUpdated(Some(saved_id)));
+                            }
                             dbg_log(&format!(
                                 "job#{my_seq} empty transcript (encode={}ms http={}ms bytes={} hedged={} chunks={} retried={})",
                                 tr.encode_ms, tr.http_ms, tr.payload_bytes, tr.hedged, tr.chunks_used, tr.retried
@@ -1132,25 +1480,12 @@ fn main() -> eframe::Result<()> {
                         // and submit revision-ordered atomic persistence to the single
                         // unified StoreWriter so paste NEVER waits on disk I/O and UI
                         // deletes/clears can never race or resurrect older snapshots.
-                        let history_saved = {
-                            let entry = Entry::with_timestamp(text.clone(), raw, recorded_at);
-                            match store.lock() {
-                                Ok(mut s) => match s.push_snapshot_with_rev(entry) {
-                                    Ok((rev, json)) => {
-                                        store_writer.submit(rev, json);
-                                        true
-                                    }
-                                    Err(e) => {
-                                        dbg_log(&format!("job#{my_seq} history serialize error: {e}"));
-                                        false
-                                    }
-                                },
-                                Err(_) => {
-                                    dbg_log(&format!("job#{my_seq} history store lock poisoned"));
-                                    false
-                                }
-                            }
-                        };
+                        let history_saved = push_history(
+                            &store,
+                            &store_writer,
+                            Entry::with_timestamp(text.clone(), raw, recorded_at),
+                            &format!("job#{my_seq}"),
+                        );
                         // History snapshot is now queued in StoreWriter; release producer guard.
                         history_job_guard.release();
 
@@ -1190,9 +1525,9 @@ fn main() -> eframe::Result<()> {
                             );
 
                             let fail_pill = if history_saved {
-                                "Paste failed — in History"
+                                "Paste failed: in History"
                             } else {
-                                "Paste failed — save error"
+                                "Paste failed: not saved"
                             };
                             match paste_res {
                                 Ok(Ok(paste::PasteOutcome::Pasted)) => {
@@ -1255,6 +1590,13 @@ fn main() -> eframe::Result<()> {
                             seq_guard.finish();
                         }
 
+                        let partial_saved = if let Some(saved_id) = partial_saved_id {
+                            let _ = tx.try_send(AppEvent::RecoveryUpdated(Some(saved_id)));
+                            true
+                        } else {
+                            false
+                        };
+
                         if let Some(pill_msg) = paste_failed_pill {
                             coord.update_display(
                                 my_gen,
@@ -1274,13 +1616,21 @@ fn main() -> eframe::Result<()> {
                                 None,
                             );
                         } else if let Some(warn_msg) = partial_warning {
+                            let (pill, status) = if partial_saved {
+                                (
+                                    "Partial - audio saved",
+                                    "Partial transcript - full audio saved, retry from History".to_string(),
+                                )
+                            } else {
+                                ("Partial - audio missed", warn_msg)
+                            };
                             coord.update_display(
                                 my_gen,
                                 &ov,
                                 &tx,
                                 None,
-                                Some("Partial — some audio missed"),
-                                Some(warn_msg),
+                                Some(pill),
+                                Some(status),
                             );
                             tokio::time::sleep(Duration::from_millis(2500)).await;
                             coord.update_display(
@@ -1312,7 +1662,7 @@ fn main() -> eframe::Result<()> {
                                         hotkey::HotkeyEvent::ServerNotReady => {
                                             dbg_log("RecordStart blocked: local server still loading");
                                             let _ = coord.check_server_ready_or_show(
-                                                &server_ready,
+                                                &hotkey_ready,
                                                 &pipeline_overlay,
                                                 &event_tx,
                                             );
@@ -1329,6 +1679,7 @@ fn main() -> eframe::Result<()> {
                                                     &cfg,
                                                     &local_server_state,
                                                     &pipeline_whisper_server,
+                                                    &local_server_ready,
                                                 );
                                                 (cfg, lg)
                                             };
@@ -1438,7 +1789,7 @@ fn main() -> eframe::Result<()> {
                                     match cmd {
                                         PipelineCmd::StartRecording if !recording => {
                                             if !coord.check_server_ready_or_show(
-                                                &server_ready,
+                                                &hotkey_ready,
                                                 &pipeline_overlay,
                                                 &event_tx,
                                             ) {
@@ -1452,6 +1803,7 @@ fn main() -> eframe::Result<()> {
                                                     &cfg,
                                                     &local_server_state,
                                                     &pipeline_whisper_server,
+                                                    &local_server_ready,
                                                 );
                                                 (cfg, lg)
                                             };
@@ -1562,6 +1914,53 @@ fn main() -> eframe::Result<()> {
                                                 "Can't switch mic while recording".into(),
                                             ));
                                         }
+                                        PipelineCmd::ClearIdleOverlay => {
+                                            coord.clear_idle_overlay(&pipeline_overlay);
+                                        }
+                                        PipelineCmd::DismissFailed { id } => {
+                                            let queue = Arc::clone(&recovery);
+                                            let tx = event_tx.clone();
+                                            rt.spawn(async move {
+                                                let _ = tokio::task::spawn_blocking(move || {
+                                                    if let Ok(mut q) = queue.lock() {
+                                                        q.remove(&id);
+                                                    }
+                                                })
+                                                .await;
+                                                let _ = tx.try_send(AppEvent::RecoveryUpdated(None));
+                                            });
+                                        }
+                                        PipelineCmd::RetryFailed { id } => {
+                                            let Some(history_guard) =
+                                                HistoryJobGuard::try_acquire(&shutting_down, &active_history_jobs)
+                                            else {
+                                                continue;
+                                            };
+                                            let (cfg, local_guard) = {
+                                                let g = shared_config.read().unwrap();
+                                                let cfg = g.clone();
+                                                let lg = LocalJobGuard::acquire(
+                                                    &cfg,
+                                                    &local_server_state,
+                                                    &pipeline_whisper_server,
+                                                    &local_server_ready,
+                                                );
+                                                (cfg, lg)
+                                            };
+                                            rt.spawn(retry_failed_recording(RetryJob {
+                                                id,
+                                                cfg,
+                                                local_guard,
+                                                started_managed_local,
+                                                local_server_ready: Arc::clone(&local_server_ready),
+                                                recovery: Arc::clone(&recovery),
+                                                store: Arc::clone(&store),
+                                                store_writer: store_writer.clone(),
+                                                clients: cloud_clients.clone(),
+                                                tx: event_tx.clone(),
+                                                _history_guard: history_guard,
+                                            }));
+                                        }
                                         _ => {}
                                     }
                                 }
@@ -1609,6 +2008,9 @@ fn main() -> eframe::Result<()> {
     let local_state_for_app = Arc::clone(&local_server_state);
     let shutting_down_for_app = Arc::clone(&shutting_down);
     let active_history_for_app = Arc::clone(&active_history_jobs);
+    let recovery_for_app = Arc::clone(&recovery);
+    let local_ready_for_app = Arc::clone(&local_server_ready);
+    let hotkey_ready_for_app = Arc::clone(&hotkey_ready);
     #[cfg(target_os = "macos")]
     let overlay_for_app = Arc::clone(&shared_overlay);
     let event_tx_for_app = event_tx.clone();
@@ -1650,6 +2052,8 @@ fn main() -> eframe::Result<()> {
             app.attach_store_writer(store_writer_for_app);
             app.attach_local_server_state(local_state_for_app);
             app.attach_shutdown_quiesce(shutting_down_for_app, active_history_for_app);
+            app.attach_recovery(recovery_for_app);
+            app.attach_local_readiness(local_ready_for_app, hotkey_ready_for_app);
             Ok(Box::new(app))
         }),
     );
@@ -1677,104 +2081,202 @@ fn main() -> eframe::Result<()> {
 
 // ── Local server management ───────────────────────────────────────────────────
 
+/// Start the managed local Whisper server when the config needs one, entirely on a
+/// background thread so the window and hotkeys come up immediately (no `kill_stale`,
+/// Python discovery, or pip install on the main thread).
+/// - Primary `Local` provider: reports progress in the status bar; `hotkey_ready`
+///   flips once the server answers.
+/// - Standby cloud fallback: loads quietly, never touches the status bar, and only
+///   logs failures so cloud dictation is never affected.
+///
+/// Either way `local_server_ready` flips once the server answers. The launch and
+/// readiness poll abort cleanly if Phonix quits or Settings stops the server.
+#[allow(clippy::too_many_arguments)]
 fn maybe_start_local_server(
     config: &Config,
+    shared_config: &Arc<RwLock<Config>>,
     event_tx: &crossbeam_channel::Sender<AppEvent>,
-    server_ready: &Arc<AtomicBool>,
+    local_server_ready: &Arc<AtomicBool>,
+    hotkey_ready: &Arc<AtomicBool>,
     overlay: &Arc<OnceLock<overlay::Overlay>>,
     coord: &PipelineCoord,
+    local_state: &Arc<Mutex<app::LocalServerState>>,
+    shutting_down: &Arc<AtomicBool>,
 ) -> Option<Arc<Mutex<server::WhisperServer>>> {
-    use config::WhisperProvider;
-
-    if config.whisper_provider != WhisperProvider::Local || !config.whisper_url_override.is_empty() {
+    if !config.needs_managed_local_server() {
         return None;
     }
+    let is_standby = {
+        let cfg = Arc::clone(shared_config);
+        move || !cfg.read().map(|c| c.is_managed_local_primary()).unwrap_or(false)
+    };
 
-    let server_py = match server::find_server_py() {
-        Some(p) => p,
-        None => {
-            let _ = event_tx.try_send(AppEvent::Error(
-                "whisper-server/server.py not found next to phonix.exe".into(),
-            ));
-            return None;
+    let fail_server = {
+        let tx = event_tx.clone();
+        let ov = Arc::clone(overlay);
+        let coord = coord.clone();
+        let state = Arc::clone(local_state);
+        let local_ready = Arc::clone(local_server_ready);
+        let hotkey_ready = Arc::clone(hotkey_ready);
+        let is_standby = is_standby.clone();
+        move |err: String| {
+            let (was_stopped, was_gated) = {
+                let mut st = state.lock().unwrap();
+                let was_stopped = st.stopped;
+                st.stopped = true;
+                local_ready.store(false, Ordering::Release);
+                let was_gated = !hotkey_ready.swap(true, Ordering::AcqRel);
+                (was_stopped, was_gated)
+            };
+            if was_stopped {
+                return;
+            }
+            if is_standby() {
+                dbg_log(&format!("local Whisper fallback unavailable: {err}"));
+                if was_gated {
+                    coord.clear_idle_overlay(&ov);
+                }
+            } else {
+                dbg_log(&err);
+                coord.clear_idle_overlay(&ov);
+                let _ = tx.try_send(AppEvent::Error(err));
+            }
         }
     };
 
-    let _ = event_tx.try_send(AppEvent::StatusUpdate(
-        "Starting local Whisper server…".into(),
-    ));
-
-    server::WhisperServer::kill_stale();
-    std::thread::sleep(Duration::from_millis(500));
-
-    let mut srv = server::WhisperServer::new();
-    let launch_token = srv.launch_token().to_string();
-    let model_arg = config.local_model_size.arg();
-    dbg_log(&format!("starting local whisper server (model={model_arg})"));
-    if let Err(e) = srv.start(&server_py, Some(model_arg)) {
-        dbg_log(&format!("local whisper server start failed: {e}"));
-        let _ = event_tx.try_send(AppEvent::Error(e));
+    let Some(server_py) = server::find_server_py() else {
+        fail_server("whisper-server/server.py not found next to phonix.exe".into());
         return None;
+    };
+    if !is_standby() {
+        let _ = event_tx.try_send(AppEvent::StatusUpdate(
+            "Starting local Whisper server...".into(),
+        ));
     }
 
-    let srv = Arc::new(Mutex::new(srv));
-
+    // Placeholder until the real child is launched; every stop path locks this slot.
+    let srv = Arc::new(Mutex::new(server::WhisperServer::new()));
+    let srv_bg = Arc::clone(&srv);
+    let local_state_bg = Arc::clone(local_state);
+    let shutting_down_bg = Arc::clone(shutting_down);
+    let cancelled = {
+        let state = Arc::clone(local_state);
+        let shutting_down = Arc::clone(shutting_down);
+        move || shutting_down.load(Ordering::Acquire) || state.lock().map(|s| s.stopped).unwrap_or(true)
+    };
+    let stop_server = move |srv: &Mutex<server::WhisperServer>| {
+        if let Ok(mut s) = srv.lock() {
+            s.stop();
+        }
+    };
     let tx = event_tx.clone();
-    let srv_poll = Arc::clone(&srv);
     let model_label = config.local_model_size.arg().to_string();
     let ready_msg = format!(
-        "Ready \u{2014} hold {} to dictate",
+        "Ready - hold {} to dictate",
         hotkey::format_hotkey_display(&config.record_key),
     );
-    let ready_flag = Arc::clone(server_ready);
+    let local_ready = Arc::clone(local_server_ready);
+    let hotkey_ready = Arc::clone(hotkey_ready);
     let ov_poll = Arc::clone(overlay);
     let coord_poll = coord.clone();
+
     std::thread::spawn(move || {
+        // -- Launch (never holding the `srv` lock across the slow `start()`) --
+        if cancelled() {
+            coord_poll.clear_idle_overlay(&ov_poll);
+            return;
+        }
+        server::WhisperServer::kill_stale();
+        std::thread::sleep(Duration::from_millis(500));
+        if cancelled() {
+            coord_poll.clear_idle_overlay(&ov_poll);
+            return;
+        }
+        let mut launched = server::WhisperServer::new();
+        let launch_token = launched.launch_token().to_string();
+        dbg_log(&format!(
+            "starting local whisper server (model={model_label}, standby_fallback={})",
+            is_standby()
+        ));
+        if let Err(e) = launched.start(&server_py, Some(&model_label)) {
+            fail_server(format!("local whisper server start failed: {e}"));
+            return;
+        }
+        if cancelled() {
+            launched.stop();
+            coord_poll.clear_idle_overlay(&ov_poll);
+            return;
+        }
+        if let Ok(mut slot) = srv_bg.lock() {
+            *slot = launched;
+        }
+
+        // -- Readiness poll --
         let start = Instant::now();
         let mut last_status_secs = 0u64;
         let mut warned_slow = false;
         loop {
-            if let Ok(mut s) = srv_poll.lock() {
+            if cancelled() {
+                stop_server(&srv_bg);
+                coord_poll.clear_idle_overlay(&ov_poll);
+                dbg_log("local whisper server stopped before ready (quit or Settings change)");
+                return;
+            }
+            if let Ok(mut s) = srv_bg.lock() {
                 if let Some(err) = s.check_early_exit() {
-                    dbg_log(&format!("local whisper server exited early: {err}"));
-                    coord_poll.clear_idle_overlay(&ov_poll);
-                    let _ = tx.try_send(AppEvent::Error(err));
+                    drop(s);
+                    fail_server(format!("local whisper server exited early: {err}"));
                     return;
                 }
             }
             if server::is_server_ready_public(&launch_token) {
+                let became_ready = local_state_bg.lock().ok().and_then(|st| {
+                    if shutting_down_bg.load(Ordering::Acquire) || st.stopped {
+                        None
+                    } else {
+                        local_ready.store(true, Ordering::Release);
+                        let was_gated = !hotkey_ready.swap(true, Ordering::AcqRel);
+                        Some(was_gated)
+                    }
+                });
+                let Some(was_gated) = became_ready else {
+                    stop_server(&srv_bg);
+                    coord_poll.clear_idle_overlay(&ov_poll);
+                    return;
+                };
+                let standby_now = is_standby();
                 dbg_log(&format!(
-                    "local whisper server ready ({model_label}) in {}ms",
+                    "local whisper server ready ({model_label}{}) in {}ms",
+                    if standby_now { ", standby fallback" } else { "" },
                     start.elapsed().as_millis()
                 ));
-                coord_poll.mark_server_ready(&ready_flag, &ov_poll, &tx, ready_msg);
+                if was_gated {
+                    coord_poll.mark_server_ready(&hotkey_ready, &ov_poll, &tx, ready_msg);
+                }
                 return;
             }
             let elapsed = start.elapsed().as_secs();
             if elapsed > 300 {
-                if let Ok(mut s) = srv_poll.lock() {
-                    s.stop();
-                }
-                let err = format!(
+                stop_server(&srv_bg);
+                fail_server(format!(
                     "Local Whisper ({model_label}) did not become ready after 5 minutes. Check whisper-server/server.log."
-                );
-                dbg_log(&err);
-                coord_poll.clear_idle_overlay(&ov_poll);
-                let _ = tx.try_send(AppEvent::Error(err));
+                ));
                 return;
             }
-            if elapsed > 120 && !warned_slow {
-                warned_slow = true;
-                let _ = tx.try_send(AppEvent::StatusUpdate(format!(
-                    "Still loading Whisper ({model_label})... this may take a few minutes on first run"
-                )));
-            }
-            if elapsed >= 5 && elapsed / 5 != last_status_secs / 5 {
-                last_status_secs = elapsed;
-                if !warned_slow {
+            if !is_standby() {
+                if elapsed > 120 && !warned_slow {
+                    warned_slow = true;
                     let _ = tx.try_send(AppEvent::StatusUpdate(format!(
-                        "Loading Whisper ({model_label})... {elapsed}s"
+                        "Still loading Whisper ({model_label})... this may take a few minutes on first run"
                     )));
+                }
+                if elapsed >= 5 && elapsed / 5 != last_status_secs / 5 {
+                    last_status_secs = elapsed;
+                    if !warned_slow {
+                        let _ = tx.try_send(AppEvent::StatusUpdate(format!(
+                            "Loading Whisper ({model_label})... {elapsed}s"
+                        )));
+                    }
                 }
             }
             std::thread::sleep(Duration::from_millis(400));
@@ -1810,7 +2312,7 @@ fn build_tray() -> (Option<tray_icon::TrayIcon>, Option<TrayMenuIds>) {
     };
 
     match TrayIconBuilder::new()
-        .with_tooltip("Phonix — voice dictation")
+        .with_tooltip("Phonix - voice dictation")
         .with_icon(make_tray_icon_rgb(100, 180, 255))
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)

@@ -219,6 +219,9 @@ pub struct Config {
     pub whisper_api_key: String,
     /// Override model — leave blank to use the provider default
     pub whisper_model_override: String,
+    /// Auto-retry on the managed local Whisper server when a cloud request fails.
+    #[serde(default)]
+    pub local_fallback: bool,
 
     // ── Cleanup LLM (text → polished text) ───────────────────────────────────
     pub cleanup_enabled: bool,
@@ -261,6 +264,7 @@ impl Default for Config {
             whisper_url_override: String::new(),
             whisper_api_key: String::new(),
             whisper_model_override: String::new(),
+            local_fallback: false,
 
             cleanup_enabled: true,
             cleanup_provider: CleanupProvider::Local,
@@ -291,6 +295,27 @@ impl Config {
         } else {
             self.whisper_provider.model()
         }
+    }
+
+    /// True when Phonix should spawn its own local Whisper server: either as the
+    /// primary provider (no URL override) or as a standby cloud fallback.
+    pub fn needs_managed_local_server(&self) -> bool {
+        self.is_managed_local_primary()
+            || (self.whisper_provider != WhisperProvider::Local && self.local_fallback)
+    }
+
+    /// True when the managed local server is the primary Whisper provider.
+    pub fn is_managed_local_primary(&self) -> bool {
+        self.whisper_provider == WhisperProvider::Local && self.whisper_url_override.trim().is_empty()
+    }
+
+    /// This config retargeted at the managed local Whisper server (for cloud fallback).
+    pub fn as_local_fallback(&self) -> Self {
+        let mut cfg = self.clone();
+        cfg.whisper_provider = WhisperProvider::Local;
+        cfg.whisper_url_override.clear();
+        cfg.whisper_model_override.clear();
+        cfg
     }
 
     /// Resolved cleanup API URL
